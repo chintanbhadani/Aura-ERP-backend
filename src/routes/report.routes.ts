@@ -225,35 +225,109 @@ router.post('/cash-book/quick-entry', async (req: Request, res: Response) => {
   }
 });
 
-// DELETE Cash Movement Entry (Payment or Expense)
+// DELETE Cash Movement Entry (Soft-delete / Cancel or Hard Delete)
 router.delete('/cash-book/entry/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    const { permanent } = req.query;
 
     // Check payment first
     const payment = await prisma.payment.findUnique({ where: { id } });
     if (payment) {
+      if (permanent === 'true') {
+        await prisma.$transaction(async (tx) => {
+          await tx.cashLedger.deleteMany({ where: { paymentId: id } });
+          await tx.payment.delete({ where: { id } });
+        });
+        return res.json({ success: true, message: 'Movement permanently deleted' });
+      }
+
+      // Soft delete: prefix with [CANCELLED] and remove CashLedger entry to reverse balance
+      const currentDesc = payment.description || '';
+      const newDesc = currentDesc.startsWith('[CANCELLED]')
+        ? currentDesc
+        : `[CANCELLED] ${currentDesc}`;
+
       await prisma.$transaction(async (tx) => {
         await tx.cashLedger.deleteMany({ where: { paymentId: id } });
-        await tx.payment.delete({ where: { id } });
+        await tx.payment.update({
+          where: { id },
+          data: { description: newDesc.trim() }
+        });
       });
-      return res.json({ success: true, message: 'Movement deleted successfully' });
+
+      return res.json({ success: true, message: 'Movement marked as CANCELLED', cancelled: true });
     }
 
     // Check expense
     const expense = await prisma.expense.findUnique({ where: { id } });
     if (expense) {
+      if (permanent === 'true') {
+        await prisma.$transaction(async (tx) => {
+          await tx.cashLedger.deleteMany({ where: { expenseId: id } });
+          await tx.expense.delete({ where: { id } });
+        });
+        return res.json({ success: true, message: 'Expense permanently deleted' });
+      }
+
+      const currentDesc = expense.description || '';
+      const newDesc = currentDesc.startsWith('[CANCELLED]')
+        ? currentDesc
+        : `[CANCELLED] ${currentDesc}`;
+
       await prisma.$transaction(async (tx) => {
         await tx.cashLedger.deleteMany({ where: { expenseId: id } });
-        await tx.expense.delete({ where: { id } });
+        await tx.expense.update({
+          where: { id },
+          data: { description: newDesc.trim() }
+        });
       });
-      return res.json({ success: true, message: 'Expense deleted successfully' });
+
+      return res.json({ success: true, message: 'Expense marked as CANCELLED', cancelled: true });
     }
 
     return res.status(404).json({ error: 'Entry not found' });
   } catch (error: any) {
-    console.error('Error deleting cash movement entry:', error);
-    res.status(500).json({ error: error.message || 'Failed to delete movement entry' });
+    console.error('Error cancelling cash movement entry:', error);
+    res.status(500).json({ error: error.message || 'Failed to cancel entry' });
+  }
+});
+
+// POST Restore Cancelled Cash Movement Entry
+router.post('/cash-book/entry/:id/restore', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+
+    const payment = await prisma.payment.findUnique({ where: { id } });
+    if (payment) {
+      const currentDesc = payment.description || '';
+      const restoredDesc = currentDesc.replace(/^\[CANCELLED\]\s*/, '').trim();
+
+      await prisma.payment.update({
+        where: { id },
+        data: { description: restoredDesc }
+      });
+
+      return res.json({ success: true, message: 'Movement restored successfully' });
+    }
+
+    const expense = await prisma.expense.findUnique({ where: { id } });
+    if (expense) {
+      const currentDesc = expense.description || '';
+      const restoredDesc = currentDesc.replace(/^\[CANCELLED\]\s*/, '').trim();
+
+      await prisma.expense.update({
+        where: { id },
+        data: { description: restoredDesc }
+      });
+
+      return res.json({ success: true, message: 'Expense restored successfully' });
+    }
+
+    return res.status(404).json({ error: 'Entry not found' });
+  } catch (error: any) {
+    console.error('Error restoring cash movement entry:', error);
+    res.status(500).json({ error: error.message || 'Failed to restore entry' });
   }
 });
 
@@ -439,15 +513,25 @@ router.get('/cash-book', async (req: Request, res: Response) => {
       let dayBankExpenses = 0;
       let dayMobileMoneyExpenses = 0;
 
+      const enrichedDayExpenses: any[] = [];
       for (const exp of dayExpenses) {
         const amt = Number(exp.amount || 0);
         const pType = exp.paymentType;
-        if (pType === 'BANK') {
-          dayBankExpenses += amt;
-        } else if (pType === 'MOBILE_MONEY') {
-          dayMobileMoneyExpenses += amt;
-        } else {
-          dayCashExpenses += amt;
+        const isCancelled = (exp.description || '').includes('[CANCELLED]') || (exp.notes || '').includes('[CANCELLED]');
+
+        enrichedDayExpenses.push({
+          ...exp,
+          isCancelled
+        });
+
+        if (!isCancelled) {
+          if (pType === 'BANK') {
+            dayBankExpenses += amt;
+          } else if (pType === 'MOBILE_MONEY') {
+            dayMobileMoneyExpenses += amt;
+          } else {
+            dayCashExpenses += amt;
+          }
         }
       }
 
@@ -466,7 +550,9 @@ router.get('/cash-book', async (req: Request, res: Response) => {
       for (const pay of dayPayments) {
         const amt = Number(pay.amount || 0);
         const rawDesc = (pay.description || '').trim();
-        const desc = rawDesc.toLowerCase();
+        const isCancelled = rawDesc.includes('[CANCELLED]') || (pay as any).status === 'Cancelled';
+        const cleanRawDesc = rawDesc.replace(/^\[CANCELLED\]\s*/i, '').trim();
+        const desc = cleanRawDesc.toLowerCase();
         const pType = pay.paymentType;
         const dir = pay.direction;
 
@@ -498,62 +584,64 @@ router.get('/cash-book', async (req: Request, res: Response) => {
         const isCapitalInflow = desc.includes('[capital_inflow]') || desc.includes('capital_inflow') ||
           desc.includes('opening balance') || desc.includes('capital inflow') || desc.includes('starting cash') || desc.includes('starting opening');
 
-        if (pType === 'CASH') {
-          if (dir === 'IN') {
-            if (isBankWithdrawal) {
-              dayCashOutFromBank += amt; // Withdrawn from bank into cash
-            } else if (isCustomerPayment) {
-              dayReceivedCreditSale += amt; // Cash collected from client for credit sale
-            } else {
-              // Direct capital / opening balance injection / business cash (does NOT touch customer credit receivables)
-              dayCashSales += amt;
+        if (!isCancelled) {
+          if (pType === 'CASH') {
+            if (dir === 'IN') {
+              if (isBankWithdrawal) {
+                dayCashOutFromBank += amt; // Withdrawn from bank into cash
+              } else if (isCustomerPayment) {
+                dayReceivedCreditSale += amt; // Cash collected from client for credit sale
+              } else {
+                // Direct capital / opening balance injection / business cash (does NOT touch customer credit receivables)
+                dayCashSales += amt;
+              }
+            } else if (dir === 'OUT') {
+              if (isBankDeposit) {
+                dayCashInBank += amt; // Cash deposited into bank
+              } else if (isSupplierPayment) {
+                dayCashPaymentForPurchase += amt; // Cash paid to supplier
+              } else {
+                dayCashExpenses += amt; // Cash operating expense
+              }
             }
-          } else if (dir === 'OUT') {
-            if (isBankDeposit) {
-              dayCashInBank += amt; // Cash deposited into bank
-            } else if (isSupplierPayment) {
-              dayCashPaymentForPurchase += amt; // Cash paid to supplier
-            } else {
-              dayCashExpenses += amt; // Cash operating expense
+          } else if (pType === 'BANK') {
+            if (dir === 'IN') {
+              if (isCustomerPayment) {
+                dayBankCustomerIn += amt;
+              } else if (isBankDeposit) {
+                dayCashInBank += amt;
+              } else {
+                dayBankSales += amt;
+              }
+            } else if (dir === 'OUT') {
+              if (isSupplierPayment) {
+                dayBankSupplierOut += amt;
+              } else if (isBankWithdrawal) {
+                dayCashOutFromBank += amt;
+              } else {
+                dayBankExpenses += amt;
+              }
             }
-          }
-        } else if (pType === 'BANK') {
-          if (dir === 'IN') {
-            if (isCustomerPayment) {
-              dayBankCustomerIn += amt;
-            } else if (isBankDeposit) {
-              dayCashInBank += amt;
-            } else {
-              dayBankSales += amt;
-            }
-          } else if (dir === 'OUT') {
-            if (isSupplierPayment) {
-              dayBankSupplierOut += amt;
-            } else if (isBankWithdrawal) {
-              dayCashOutFromBank += amt;
-            } else {
-              dayBankExpenses += amt;
-            }
-          }
-        } else if (pType === 'MOBILE_MONEY') {
-          if (dir === 'IN') {
-            if (isCustomerPayment) {
-              dayMobileMoneyCustomerIn += amt;
-            } else {
-              dayMobileMoneySales += amt;
-            }
-          } else if (dir === 'OUT') {
-            if (isSupplierPayment) {
-              dayMobileMoneySupplierOut += amt;
-            } else {
-              dayMobileMoneyExpenses += amt;
+          } else if (pType === 'MOBILE_MONEY') {
+            if (dir === 'IN') {
+              if (isCustomerPayment) {
+                dayMobileMoneyCustomerIn += amt;
+              } else {
+                dayMobileMoneySales += amt;
+              }
+            } else if (dir === 'OUT') {
+              if (isSupplierPayment) {
+                dayMobileMoneySupplierOut += amt;
+              } else {
+                dayMobileMoneyExpenses += amt;
+              }
             }
           }
         }
 
         // Clean user note
-        let cleanNote = rawDesc;
-        const tagMatch = rawDesc.match(/^\[([A-Z_]+)\]\s*(.*)$/);
+        let cleanNote = cleanRawDesc;
+        const tagMatch = cleanRawDesc.match(/^\[([A-Z_]+)\]\s*(.*)$/);
         if (tagMatch) {
           const stripped = tagMatch[2];
           // If stripped contains ": note", get the note
@@ -563,7 +651,7 @@ router.get('/cash-book', async (req: Request, res: Response) => {
 
         // Movement metadata for UI
         let movementCategory = 'OTHER';
-        let movementTitle = rawDesc || (dir === 'IN' ? 'Cash IN' : 'Cash OUT');
+        let movementTitle = cleanRawDesc || (dir === 'IN' ? 'Cash IN' : 'Cash OUT');
         let movementSubtitle = dir === 'IN' ? 'Cash IN' : 'Cash OUT';
         let movementBadge: string = String(pType);
 
@@ -594,8 +682,14 @@ router.get('/cash-book', async (req: Request, res: Response) => {
           movementBadge = pType;
         }
 
+        if (isCancelled) {
+          movementBadge = 'CANCELLED';
+          movementSubtitle = 'Cancelled & Reversed';
+        }
+
         enrichedDayPayments.push({
           ...pay,
+          isCancelled,
           movementCategory,
           movementTitle,
           movementSubtitle,
@@ -645,7 +739,7 @@ router.get('/cash-book', async (req: Request, res: Response) => {
         details: {
           sales: dayInvoices.filter(i => i.type === 'SALES'),
           purchases: dayInvoices.filter(i => i.type === 'PURCHASE'),
-          expenses: dayExpenses,
+          expenses: enrichedDayExpenses,
           payments: enrichedDayPayments
         }
       });
