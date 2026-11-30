@@ -19,8 +19,11 @@ const getDatesInRange = (startDate: Date, endDate: Date) => {
   return dates;
 };
 
-// Helper to format date YYYY-MM-DD in local time
+// Helper to format date YYYY-MM-DD safely
 const toDateStr = (d: Date | string) => {
+  if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}/.test(d)) {
+    return d.substring(0, 10);
+  }
   const dt = new Date(d);
   const year = dt.getFullYear();
   const month = String(dt.getMonth() + 1).padStart(2, '0');
@@ -87,40 +90,62 @@ router.post('/cash-book/config', async (req: Request, res: Response) => {
 // POST Quick Cash Movement Entry (Bank Deposit/Withdrawal, Credit Collection, Supplier Settlement)
 router.post('/cash-book/quick-entry', async (req: Request, res: Response) => {
   try {
-    const { type, amount, date, description, customerId, supplierId, paymentType } = req.body;
+    const { type, amount, date, description, customerId, supplierId, paymentType, companyId } = req.body;
     const numAmount = Number(amount);
     if (!numAmount || numAmount <= 0) {
       return res.status(400).json({ error: 'Valid positive amount is required' });
     }
 
-    const txDate = date ? new Date(date) : new Date();
+    let txDate: Date;
+    if (date && typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      txDate = new Date(`${date}T12:00:00Z`);
+    } else if (date) {
+      txDate = new Date(date);
+    } else {
+      txDate = new Date();
+    }
 
+    const cleanDesc = description?.trim();
     let createdPayment: any = null;
 
     if (type === 'BANK_DEPOSIT') {
       // Cash out of store into bank
+      const finalDesc = cleanDesc 
+        ? `[BANK_DEPOSIT] Deposit store cash into bank: ${cleanDesc}` 
+        : `[BANK_DEPOSIT] Deposit store cash into bank`;
+
       createdPayment = await prisma.payment.create({
         data: {
           date: txDate,
           paymentType: 'CASH',
           direction: 'OUT',
           amount: numAmount,
-          description: description || 'Cash Deposit into Bank'
+          description: finalDesc,
+          companyId: companyId || undefined
         }
       });
     } else if (type === 'BANK_WITHDRAWAL') {
       // Cash into store from bank
+      const finalDesc = cleanDesc 
+        ? `[BANK_WITHDRAWAL] Withdraw cash from bank to store: ${cleanDesc}` 
+        : `[BANK_WITHDRAWAL] Withdraw cash from bank to store`;
+
       createdPayment = await prisma.payment.create({
         data: {
           date: txDate,
           paymentType: 'CASH',
           direction: 'IN',
           amount: numAmount,
-          description: description || 'Cash Withdrawal from Bank'
+          description: finalDesc,
+          companyId: companyId || undefined
         }
       });
     } else if (type === 'CREDIT_COLLECTION') {
       // Customer payment for credit sale
+      const finalDesc = cleanDesc 
+        ? `[CUSTOMER_RECEIPT] Received payment for credit sale: ${cleanDesc}` 
+        : `[CUSTOMER_RECEIPT] Received payment for credit sale`;
+
       createdPayment = await prisma.payment.create({
         data: {
           date: txDate,
@@ -128,11 +153,16 @@ router.post('/cash-book/quick-entry', async (req: Request, res: Response) => {
           direction: 'IN',
           amount: numAmount,
           customerId: customerId || null,
-          description: description || 'Received Payment for Credit Sale'
+          description: finalDesc,
+          companyId: companyId || undefined
         }
       });
     } else if (type === 'CREDIT_PAYMENT') {
       // Supplier payout for credit purchase
+      const finalDesc = cleanDesc 
+        ? `[SUPPLIER_PAYOUT] Payment to supplier for purchase: ${cleanDesc}` 
+        : `[SUPPLIER_PAYOUT] Payment to supplier for purchase`;
+
       createdPayment = await prisma.payment.create({
         data: {
           date: txDate,
@@ -140,38 +170,50 @@ router.post('/cash-book/quick-entry', async (req: Request, res: Response) => {
           direction: 'OUT',
           amount: numAmount,
           supplierId: supplierId || null,
-          description: description || 'Payment to Supplier for Purchase'
+          description: finalDesc,
+          companyId: companyId || undefined
         }
       });
     } else if (type === 'OPENING_BALANCE' || type === 'CAPITAL_INFLOW') {
       // Starting opening balance or capital inflow into store cash
+      const finalDesc = cleanDesc 
+        ? `[CAPITAL_INFLOW] Capital Inflow / Starting Opening Cash: ${cleanDesc}` 
+        : `[CAPITAL_INFLOW] Capital Inflow / Starting Opening Cash`;
+
       createdPayment = await prisma.payment.create({
         data: {
           date: txDate,
           paymentType: (paymentType as any) || 'CASH',
           direction: 'IN',
           amount: numAmount,
-          description: description || 'Starting Opening Balance / Capital Inflow'
+          description: finalDesc,
+          companyId: companyId || undefined
         }
       });
     } else if (type === 'EXPENSE') {
-      const cleanDesc = description?.trim() || 'Store Operating Expense';
+      const expDesc = cleanDesc || 'Store Operating Expense';
       createdPayment = await prisma.expense.create({
         data: {
           date: txDate,
-          description: cleanDesc,
+          description: expDesc,
           amount: numAmount,
-          paymentType: (paymentType as any) || 'CASH'
+          paymentType: (paymentType as any) || 'CASH',
+          companyId: companyId || undefined
         }
       });
     } else {
+      const finalDesc = cleanDesc 
+        ? `[CASH_MOVEMENT] Cash movement: ${cleanDesc}` 
+        : `[CASH_MOVEMENT] Cash Movement Entry`;
+
       createdPayment = await prisma.payment.create({
         data: {
           date: txDate,
           paymentType: (paymentType as any) || 'CASH',
           direction: 'IN',
           amount: numAmount,
-          description: description || 'Cash Movement Entry'
+          description: finalDesc,
+          companyId: companyId || undefined
         }
       });
     }
@@ -387,21 +429,46 @@ router.get('/cash-book', async (req: Request, res: Response) => {
       let dayMobileMoneyCustomerIn = 0;
       let dayMobileMoneySupplierOut = 0;
 
+      const enrichedDayPayments: any[] = [];
+
       for (const pay of dayPayments) {
         const amt = Number(pay.amount || 0);
-        const desc = (pay.description || '').toLowerCase();
+        const rawDesc = (pay.description || '').trim();
+        const desc = rawDesc.toLowerCase();
         const pType = pay.paymentType;
         const dir = pay.direction;
 
-        const isBankTransfer = desc.includes('bank') || desc.includes('deposit') || desc.includes('withdraw');
-        // Customer credit settlement ONLY if customerId exists or explicitly noted as customer/credit collection
-        const isCustomerPayment = Boolean(pay.customerId) || desc.includes('customer') || desc.includes('client') || desc.includes('credit sale') || desc.includes('credit collection') || desc.includes('received payment for credit');
-        // Supplier payout ONLY if supplierId exists or explicitly noted as supplier payout
-        const isSupplierPayment = Boolean(pay.supplierId) || desc.includes('supplier') || desc.includes('vendor') || desc.includes('payment to supplier') || desc.includes('purchase payout');
+        // Customer credit settlement check
+        const isCustomerPayment = Boolean(pay.customerId) || Boolean(pay.customer) ||
+          desc.includes('[customer_receipt]') || desc.includes('customer') || desc.includes('client') ||
+          desc.includes('credit sale') || desc.includes('credit collection') || desc.includes('received payment');
+
+        // Supplier payout check
+        const isSupplierPayment = Boolean(pay.supplierId) || Boolean(pay.supplier) ||
+          desc.includes('[supplier_payout]') || desc.includes('supplier') || desc.includes('vendor') ||
+          desc.includes('payment to supplier') || desc.includes('purchase payout') || desc.includes('purchase payment');
+
+        // Bank deposit check (Cash out of store into Bank)
+        // Also captures historical records like "VADHARO" (cash out with no supplier/customer)
+        const isBankDeposit = desc.includes('[bank_deposit]') || desc.includes('bank_deposit') ||
+          desc.includes('deposit store cash') || desc.includes('store cash into bank') ||
+          desc.includes('cash in bank') || desc.includes('store to bank') || desc.includes('to bank') ||
+          desc.includes('bank deposit') || desc.includes('vadharo') ||
+          (pType === 'CASH' && dir === 'OUT' && !isSupplierPayment && !isCustomerPayment && !desc.includes('expense') && !desc.includes('purchase'));
+
+        // Bank withdrawal check (Bank to store cash)
+        const isBankWithdrawal = desc.includes('[bank_withdrawal]') || desc.includes('bank_withdrawal') ||
+          desc.includes('withdraw cash from bank') || desc.includes('cash from bank') ||
+          desc.includes('cash out from bank') || desc.includes('bank to store') ||
+          desc.includes('withdraw') || desc.includes('withdrawal');
+
+        // Capital inflow check
+        const isCapitalInflow = desc.includes('[capital_inflow]') || desc.includes('capital_inflow') ||
+          desc.includes('opening balance') || desc.includes('capital inflow') || desc.includes('starting cash') || desc.includes('starting opening');
 
         if (pType === 'CASH') {
           if (dir === 'IN') {
-            if (isBankTransfer) {
+            if (isBankWithdrawal) {
               dayCashOutFromBank += amt; // Withdrawn from bank into cash
             } else if (isCustomerPayment) {
               dayReceivedCreditSale += amt; // Cash collected from client for credit sale
@@ -410,7 +477,7 @@ router.get('/cash-book', async (req: Request, res: Response) => {
               dayCashSales += amt;
             }
           } else if (dir === 'OUT') {
-            if (isBankTransfer) {
+            if (isBankDeposit) {
               dayCashInBank += amt; // Cash deposited into bank
             } else if (isSupplierPayment) {
               dayCashPaymentForPurchase += amt; // Cash paid to supplier
@@ -422,12 +489,16 @@ router.get('/cash-book', async (req: Request, res: Response) => {
           if (dir === 'IN') {
             if (isCustomerPayment) {
               dayBankCustomerIn += amt;
+            } else if (isBankDeposit) {
+              dayCashInBank += amt;
             } else {
               dayBankSales += amt;
             }
           } else if (dir === 'OUT') {
             if (isSupplierPayment) {
               dayBankSupplierOut += amt;
+            } else if (isBankWithdrawal) {
+              dayCashOutFromBank += amt;
             } else {
               dayBankExpenses += amt;
             }
@@ -447,6 +518,58 @@ router.get('/cash-book', async (req: Request, res: Response) => {
             }
           }
         }
+
+        // Clean user note
+        let cleanNote = rawDesc;
+        const tagMatch = rawDesc.match(/^\[([A-Z_]+)\]\s*(.*)$/);
+        if (tagMatch) {
+          const stripped = tagMatch[2];
+          // If stripped contains ": note", get the note
+          const subMatch = stripped.match(/^[^:]+:\s*(.+)$/);
+          cleanNote = subMatch ? subMatch[1] : stripped;
+        }
+
+        // Movement metadata for UI
+        let movementCategory = 'OTHER';
+        let movementTitle = rawDesc || (dir === 'IN' ? 'Cash IN' : 'Cash OUT');
+        let movementSubtitle = dir === 'IN' ? 'Cash IN' : 'Cash OUT';
+        let movementBadge: string = String(pType);
+
+        if (isBankDeposit) {
+          movementCategory = 'BANK_DEPOSIT';
+          movementTitle = 'Deposit Store Cash into Bank';
+          movementSubtitle = 'Cash OUT from store ➔ Bank IN';
+          movementBadge = 'CASH → BANK';
+        } else if (isBankWithdrawal) {
+          movementCategory = 'BANK_WITHDRAWAL';
+          movementTitle = 'Withdraw Cash from Bank into Store';
+          movementSubtitle = 'Bank OUT ➔ Cash IN to store';
+          movementBadge = 'BANK → CASH';
+        } else if (isCustomerPayment) {
+          movementCategory = 'CREDIT_COLLECTION';
+          movementTitle = pay.customer?.name ? `Customer Receipt: ${pay.customer.name}` : 'Customer Credit Receipt';
+          movementSubtitle = pType === 'MOBILE_MONEY' ? 'Customer Receipt (MoMo IN)' : pType === 'BANK' ? 'Customer Receipt (Bank IN)' : 'Customer Receipt (Cash IN)';
+          movementBadge = pType === 'MOBILE_MONEY' ? 'MOMO' : pType === 'BANK' ? 'BANK' : 'CASH';
+        } else if (isSupplierPayment) {
+          movementCategory = 'CREDIT_PAYMENT';
+          movementTitle = pay.supplier?.name ? `Supplier Payout: ${pay.supplier.name}` : 'Supplier Payment for Purchase';
+          movementSubtitle = pType === 'MOBILE_MONEY' ? 'Supplier Payout (MoMo OUT)' : pType === 'BANK' ? 'Supplier Payout (Bank OUT)' : 'Supplier Payout (Cash OUT)';
+          movementBadge = pType === 'MOBILE_MONEY' ? 'MOMO' : pType === 'BANK' ? 'BANK' : 'CASH';
+        } else if (isCapitalInflow) {
+          movementCategory = 'CAPITAL_INFLOW';
+          movementTitle = 'Capital Inflow / Starting Cash';
+          movementSubtitle = 'Direct capital injection into store';
+          movementBadge = pType;
+        }
+
+        enrichedDayPayments.push({
+          ...pay,
+          movementCategory,
+          movementTitle,
+          movementSubtitle,
+          movementBadge,
+          cleanNote: (cleanNote && cleanNote.toLowerCase() !== movementTitle.toLowerCase()) ? cleanNote : ''
+        });
       }
 
       // Cash at store calculation
@@ -491,7 +614,7 @@ router.get('/cash-book', async (req: Request, res: Response) => {
           sales: dayInvoices.filter(i => i.type === 'SALES'),
           purchases: dayInvoices.filter(i => i.type === 'PURCHASE'),
           expenses: dayExpenses,
-          payments: dayPayments
+          payments: enrichedDayPayments
         }
       });
     }
