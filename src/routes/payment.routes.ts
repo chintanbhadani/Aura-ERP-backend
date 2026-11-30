@@ -99,4 +99,36 @@ router.post('/', async (req: Request, res: Response) => {
   }
 });
 
+// DELETE payment
+router.delete('/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+
+    const payment = await prisma.payment.findUnique({
+      where: { id },
+    });
+
+    if (!payment) {
+      return res.status(404).json({ error: 'Payment not found' });
+    }
+
+    await prisma.$transaction(async (tx) => {
+      // 1. Delete associated CashLedger entries if any
+      await tx.cashLedger.deleteMany({
+        where: { paymentId: id },
+      });
+
+      // 2. Delete the payment
+      await tx.payment.delete({
+        where: { id },
+      });
+    });
+
+    res.json({ success: true, message: 'Payment deleted successfully' });
+  } catch (error) {
+    console.error('Error deleting payment:', error);
+    res.status(500).json({ error: 'Failed to delete payment' });
+  }
+});
+
 export default router;

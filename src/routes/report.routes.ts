@@ -225,6 +225,38 @@ router.post('/cash-book/quick-entry', async (req: Request, res: Response) => {
   }
 });
 
+// DELETE Cash Movement Entry (Payment or Expense)
+router.delete('/cash-book/entry/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+
+    // Check payment first
+    const payment = await prisma.payment.findUnique({ where: { id } });
+    if (payment) {
+      await prisma.$transaction(async (tx) => {
+        await tx.cashLedger.deleteMany({ where: { paymentId: id } });
+        await tx.payment.delete({ where: { id } });
+      });
+      return res.json({ success: true, message: 'Movement deleted successfully' });
+    }
+
+    // Check expense
+    const expense = await prisma.expense.findUnique({ where: { id } });
+    if (expense) {
+      await prisma.$transaction(async (tx) => {
+        await tx.cashLedger.deleteMany({ where: { expenseId: id } });
+        await tx.expense.delete({ where: { id } });
+      });
+      return res.json({ success: true, message: 'Expense deleted successfully' });
+    }
+
+    return res.status(404).json({ error: 'Entry not found' });
+  } catch (error: any) {
+    console.error('Error deleting cash movement entry:', error);
+    res.status(500).json({ error: error.message || 'Failed to delete movement entry' });
+  }
+});
+
 // GET Cash Book & Balance Sheet Report (Auto-generated from Invoices, Expenses & Payments)
 router.get('/cash-book', async (req: Request, res: Response) => {
   try {
