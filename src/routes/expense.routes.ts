@@ -21,7 +21,9 @@ const DEFAULT_DESCRIPTIONS = [
   'KAVERA',
   'BANER PRINTING',
   'DELEVARY NOTE',
-  'AIRTIME'
+  'AIRTIME',
+  'SHIPPING CHARGE',
+  'LABOR COST'
 ];
 
 // GET all expenses
@@ -60,6 +62,28 @@ router.get('/', async (req: Request, res: Response) => {
   } catch (error) {
     console.error('Error fetching expenses:', error);
     res.status(500).json({ error: 'Failed to fetch expenses' });
+  }
+});
+
+// GET single expense by id
+router.get('/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const expense = await prisma.expense.findUnique({
+      where: { id },
+      include: {
+        company: true,
+      },
+    });
+
+    if (!expense) {
+      return res.status(404).json({ error: 'Expense not found' });
+    }
+
+    res.json(expense);
+  } catch (error) {
+    console.error('Error fetching expense by id:', error);
+    res.status(500).json({ error: 'Failed to fetch expense' });
   }
 });
 

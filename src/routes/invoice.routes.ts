@@ -23,11 +23,155 @@ async function ensureInvoiceColumns() {
     await prisma.$executeRawUnsafe(`ALTER TABLE "Invoice" ADD COLUMN IF NOT EXISTS "companyId" TEXT;`);
     await prisma.$executeRawUnsafe(`UPDATE "Invoice" SET "status" = 'Draft' WHERE "status" IS NULL;`);
     invoiceColumnsChecked = true;
+    await syncExistingInvoiceExpenses();
   } catch (err: any) {
     logger.error('Error ensuring Invoice columns:', { error: err?.message || err, stack: err?.stack });
   }
 }
 ensureInvoiceColumns();
+
+// Synchronize Shipping Charge and Labor Cost as Expenses linked to this Invoice
+export async function syncInvoiceExpenses(tx: any, invoice: any) {
+  if (!invoice || !invoice.invoiceNumber) return;
+  const invoiceNumber = String(invoice.invoiceNumber).trim();
+  const invoiceType = invoice.type; // 'SALES' or 'PURCHASE'
+  const isDraft = !invoice.status || String(invoice.status).trim().toLowerCase() === 'draft';
+  const isCancelled = String(invoice.status).trim().toLowerCase() === 'cancelled';
+  const typeLabel = invoiceType === 'SALES' ? 'Sales Invoice' : 'Purchase Invoice';
+  const refTag = `[INV_REF:${invoiceNumber}]`;
+
+  // If invoice is Draft or Cancelled:
+  if (isDraft || isCancelled) {
+    if (isCancelled) {
+      // Soft-cancel existing linked expenses so audit trail is preserved
+      const existingExpenses = await tx.expense.findMany({
+        where: {
+          notes: { contains: refTag }
+        }
+      });
+      for (const exp of existingExpenses) {
+        if (!exp.description.includes('[CANCELLED]')) {
+          await tx.expense.update({
+            where: { id: exp.id },
+            data: { description: `[CANCELLED] ${exp.description}` }
+          });
+        }
+      }
+    } else {
+      // Draft: remove any previously generated expenses
+      await tx.expense.deleteMany({
+        where: {
+          notes: { contains: refTag }
+        }
+      });
+    }
+    return;
+  }
+
+  // Invoice is SUBMITTED
+  const shippingCharge = Number(invoice.shippingCharge || 0);
+  const laborCost = Number(invoice.laborCost || 0);
+  const pType = invoice.paymentType === 'BANK' ? 'BANK' : (invoice.paymentType === 'MOBILE_MONEY' ? 'MOBILE_MONEY' : 'CASH');
+
+  // Find existing expenses for this invoice
+  const existingExpenses = await tx.expense.findMany({
+    where: {
+      notes: { contains: refTag }
+    }
+  });
+
+  const existingShipping = existingExpenses.find((e: any) => 
+    e.description.toLowerCase().includes('shipping') || e.notes?.toLowerCase().includes('shipping')
+  );
+  const existingLabor = existingExpenses.find((e: any) => 
+    e.description.toLowerCase().includes('labor') || e.notes?.toLowerCase().includes('labor')
+  );
+
+  // 1. Shipping Charge
+  if (shippingCharge > 0) {
+    const shippingDesc = 'Shipping Charge';
+    const shippingNotes = `${refTag} Reference: ${invoiceNumber} (${typeLabel}) - Shipping Charge`;
+    if (existingShipping) {
+      await tx.expense.update({
+        where: { id: existingShipping.id },
+        data: {
+          date: invoice.date,
+          description: shippingDesc,
+          amount: shippingCharge,
+          paymentType: pType,
+          companyId: invoice.companyId || null,
+          notes: shippingNotes
+        }
+      });
+    } else {
+      await tx.expense.create({
+        data: {
+          date: invoice.date,
+          description: shippingDesc,
+          amount: shippingCharge,
+          paymentType: pType,
+          companyId: invoice.companyId || null,
+          notes: shippingNotes
+        }
+      });
+    }
+  } else if (existingShipping) {
+    await tx.expense.delete({ where: { id: existingShipping.id } });
+  }
+
+  // 2. Labor Cost
+  if (laborCost > 0) {
+    const laborDesc = 'Labor Cost';
+    const laborNotes = `${refTag} Reference: ${invoiceNumber} (${typeLabel}) - Labor Cost`;
+    if (existingLabor) {
+      await tx.expense.update({
+        where: { id: existingLabor.id },
+        data: {
+          date: invoice.date,
+          description: laborDesc,
+          amount: laborCost,
+          paymentType: pType,
+          companyId: invoice.companyId || null,
+          notes: laborNotes
+        }
+      });
+    } else {
+      await tx.expense.create({
+        data: {
+          date: invoice.date,
+          description: laborDesc,
+          amount: laborCost,
+          paymentType: pType,
+          companyId: invoice.companyId || null,
+          notes: laborNotes
+        }
+      });
+    }
+  } else if (existingLabor) {
+    await tx.expense.delete({ where: { id: existingLabor.id } });
+  }
+}
+
+// Background sync for historical submitted invoices with shipping/labor charges
+async function syncExistingInvoiceExpenses() {
+  try {
+    const submittedInvoices = await prisma.invoice.findMany({
+      where: {
+        status: { in: ['Submitted', 'Paid', 'Partially Paid'] },
+        OR: [
+          { shippingCharge: { gt: 0 } },
+          { laborCost: { gt: 0 } }
+        ]
+      }
+    });
+
+    for (const inv of submittedInvoices) {
+      await syncInvoiceExpenses(prisma, inv);
+    }
+  } catch (err: any) {
+    logger.error('Error syncing existing invoice expenses:', { error: err?.message || err });
+  }
+}
 
 // Utility to generate invoice number (ignoring amended suffixes)
 const generateInvoiceNumber = async (type: InvoiceType) => {
@@ -826,6 +970,9 @@ router.post('/', async (req: Request, res: Response) => {
         }
       }
 
+      // Synchronize Shipping Charge and Labor Cost as Expenses
+      await syncInvoiceExpenses(tx, invoice);
+
       return invoice;
     });
 
@@ -1249,6 +1396,9 @@ router.put('/:id', async (req: Request, res: Response) => {
         `;
       }
       }
+
+      // Synchronize Shipping Charge and Labor Cost as Expenses
+      await syncInvoiceExpenses(tx, updatedInvoice);
 
       return updatedInvoice;
     });
@@ -2054,6 +2204,9 @@ router.post('/bulk-submit', async (req: Request, res: Response) => {
             where: { id: inv.id },
             data: { status: 'Submitted' }
           });
+
+          // Synchronize Shipping Charge and Labor Cost as Expenses
+          await syncInvoiceExpenses(tx, { ...inv, status: 'Submitted' });
         });
 
         submittedCount++;
@@ -2169,6 +2322,7 @@ router.post('/bulk-cancel', async (req: Request, res: Response) => {
               where: { id },
               data: { status: 'Cancelled' },
             });
+            await syncInvoiceExpenses(tx, { ...existingInvoice, status: 'Cancelled' });
           });
           cancelledCount++;
         } else if (existingInvoice.type === 'PURCHASE') {
@@ -2271,6 +2425,7 @@ router.post('/bulk-cancel', async (req: Request, res: Response) => {
               where: { id },
               data: { status: 'Cancelled' },
             });
+            await syncInvoiceExpenses(tx, { ...existingInvoice, status: 'Cancelled' });
           });
           cancelledCount++;
         }
@@ -2443,10 +2598,12 @@ router.post('/:id/cancel', async (req: Request, res: Response) => {
           await tx.payment.deleteMany({ where: { invoiceId: id } });
         }
 
-        return tx.invoice.update({
+        const updated = await tx.invoice.update({
           where: { id },
           data: { status: 'Cancelled' },
         });
+        await syncInvoiceExpenses(tx, { ...existingInvoice, status: 'Cancelled' });
+        return updated;
       });
 
       return res.json({
@@ -2620,10 +2777,12 @@ router.post('/:id/cancel', async (req: Request, res: Response) => {
           await tx.payment.deleteMany({ where: { invoiceId: id } });
         }
 
-        return tx.invoice.update({
+        const updated = await tx.invoice.update({
           where: { id },
           data: { status: 'Cancelled' },
         });
+        await syncInvoiceExpenses(tx, { ...existingInvoice, status: 'Cancelled' });
+        return updated;
       });
 
       return res.json({
