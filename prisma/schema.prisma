@@ -365,3 +365,26 @@ model StockCountItem {
   createdAt     DateTime          @default(now())
   updatedAt     DateTime          @updatedAt
 }
+
+model AiChatSession {
+  id        String          @id @default(uuid())
+  userId    String
+  title     String          @default("New Chat")
+  messages  AiChatMessage[]
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+}
+
+model AiChatMessage {
+  id            String        @id @default(uuid())
+  sessionId     String
+  session       AiChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  role          String        // 'user' | 'assistant'
+  text          String
+  modelUsed     String?
+  toolsUsed     Json?
+  pendingAction Json?
+  actionStatus  String?       // 'pending' | 'completed' | 'cancelled'
+  actionResult  Json?
+  createdAt     DateTime      @default(now())
+}

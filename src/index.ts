@@ -77,6 +77,7 @@ import companyRoutes from './routes/company.routes';
 import repackRoutes from './routes/repack.routes';
 import uploadRoutes from './routes/upload.routes';
 import stockCountRoutes from './routes/stockCount.routes';
+import aiRoutes from './routes/ai.routes';
 import { startTelegramLockdownBot } from './services/telegramBotService';
 
 // Routes setup
@@ -107,6 +108,7 @@ app.use('/api/stock-entries', stockEntryRoutes);
 app.use('/api/stock-ledger', stockEntryRoutes); // Alias
 app.use('/api/repack', repackRoutes);
 app.use('/api/stock-count', stockCountRoutes);
+app.use('/api/ai', aiRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/bin-report', (req, res, next) => {
   req.url = '/bin-report' + req.url;
