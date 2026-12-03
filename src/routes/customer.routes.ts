@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { PrismaClient } from '@prisma/client';
 import multer from 'multer';
 import * as xlsx from 'xlsx';
+import { createPaymentChargeExpense } from '../utils/paymentChargeExpense';
 
 const upload = multer({ storage: multer.memoryStorage() });
 
@@ -338,7 +339,8 @@ router.post('/:id/payments', async (req: Request, res: Response) => {
       invoiceId,
       direction = 'IN',
       allocations,
-      companyId
+      companyId,
+      transactionCharge
     } = req.body;
 
     const numAmount = Number(amount);
@@ -365,6 +367,9 @@ router.post('/:id/payments', async (req: Request, res: Response) => {
     const pType = paymentType || 'CASH';
     const paymentDate = date ? new Date(date) : new Date();
     const amountChange = direction === 'IN' ? numAmount : -numAmount;
+    const numCharge = (pType === 'BANK' || pType === 'MOBILE_MONEY')
+      ? Math.max(0, Number(transactionCharge || 0))
+      : 0;
 
     const result = await prisma.$transaction(async (tx) => {
       const createdPayments: any[] = [];
@@ -382,6 +387,7 @@ router.post('/:id/payments', async (req: Request, res: Response) => {
                 paymentType: pType as any,
                 direction,
                 amount: allocAmt,
+                transactionCharge: createdPayments.length === 0 ? numCharge : 0,
                 description: alloc.description || description || `Payment received for ${alloc.refNo || 'invoice'}`,
                 customerId: id,
                 invoiceId: alloc.invoiceId || null,
@@ -401,6 +407,7 @@ router.post('/:id/payments', async (req: Request, res: Response) => {
               paymentType: pType as any,
               direction,
               amount: unallocatedAdvance,
+              transactionCharge: createdPayments.length === 0 ? numCharge : 0,
               description: description ? `${description} (Advance on Account)` : `Advance on Account from customer ${customer.name}`,
               customerId: id,
               invoiceId: null,
@@ -417,6 +424,7 @@ router.post('/:id/payments', async (req: Request, res: Response) => {
             paymentType: pType as any,
             direction,
             amount: numAmount,
+            transactionCharge: numCharge,
             description: description || `Payment received from customer ${customer.name}`,
             customerId: id,
             invoiceId: invoiceId || null,
@@ -455,6 +463,18 @@ router.post('/:id/payments', async (req: Request, res: Response) => {
         WHERE CAST("paymentType" AS TEXT) = ${pType}
           AND date > ${paymentDate}::TIMESTAMP
       `;
+
+      // 3. Auto-record Bank / Mobile Money charge as an Expense
+      if (numCharge > 0 && createdPayments[0]?.id) {
+        await createPaymentChargeExpense(tx, {
+          date: paymentDate,
+          paymentType: pType,
+          chargeAmount: numCharge,
+          companyId: resolvedCompanyId,
+          paymentId: createdPayments[0].id,
+          notesLabel: `Customer Receipt (${customer.name})${description ? ` - ${description}` : ''}`,
+        });
+      }
 
       return createdPayments.length === 1 ? createdPayments[0] : { success: true, count: createdPayments.length, payments: createdPayments };
     });

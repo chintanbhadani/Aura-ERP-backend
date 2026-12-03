@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { PrismaClient } from '@prisma/client';
+import { createPaymentChargeExpense, syncPaymentChargeExpenses } from '../utils/paymentChargeExpense';
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -34,16 +35,21 @@ router.post('/', async (req: Request, res: Response) => {
       customerId,
       supplierId,
       invoiceId,
+      companyId,
+      transactionCharge,
     } = req.body;
 
     if (!paymentType || !direction || amount === undefined || amount === null) {
       return res.status(400).json({ error: 'paymentType, direction, and amount are required' });
     }
 
-    const pType = paymentType; // CASH or BANK
+    const pType = paymentType; // CASH or BANK or MOBILE_MONEY
     const pAmount = Number(amount);
     const paymentDate = date ? new Date(date) : new Date();
     const amountChange = direction === 'IN' ? pAmount : -pAmount;
+    const numCharge = (pType === 'BANK' || pType === 'MOBILE_MONEY')
+      ? Math.max(0, Number(transactionCharge || 0))
+      : 0;
 
     const result = await prisma.$transaction(async (tx) => {
       // 1. Create Payment record
@@ -53,10 +59,12 @@ router.post('/', async (req: Request, res: Response) => {
           paymentType: pType,
           direction,
           amount: pAmount,
+          transactionCharge: numCharge,
           description: description || null,
           customerId: customerId || null,
           supplierId: supplierId || null,
           invoiceId: invoiceId || null,
+          companyId: companyId || null,
         },
       });
 
@@ -89,6 +97,17 @@ router.post('/', async (req: Request, res: Response) => {
             AND date > ${paymentDate}::TIMESTAMP
       `;
 
+      if (numCharge > 0) {
+        await createPaymentChargeExpense(tx, {
+          date: paymentDate,
+          paymentType: pType,
+          chargeAmount: numCharge,
+          companyId: companyId || null,
+          paymentId: payment.id,
+          notesLabel: `Payment${description ? `: ${description}` : ''}`,
+        });
+      }
+
       return payment;
     });
 
@@ -113,7 +132,8 @@ router.delete('/:id', async (req: Request, res: Response) => {
     }
 
     await prisma.$transaction(async (tx) => {
-      // 1. Delete associated CashLedger entries if any
+      // 1. Delete associated fee Expenses & CashLedger entries if any
+      await syncPaymentChargeExpenses(tx, id, 'delete');
       await tx.cashLedger.deleteMany({
         where: { paymentId: id },
       });

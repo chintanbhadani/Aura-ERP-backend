@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { PrismaClient, Prisma } from '@prisma/client';
+import { createPaymentChargeExpense, syncPaymentChargeExpenses } from '../utils/paymentChargeExpense';
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -90,7 +91,7 @@ router.post('/cash-book/config', async (req: Request, res: Response) => {
 // POST Quick Cash Movement Entry (Bank Deposit/Withdrawal, Credit Collection, Supplier Settlement)
 router.post('/cash-book/quick-entry', async (req: Request, res: Response) => {
   try {
-    const { type, amount, date, description, customerId, supplierId, paymentType, companyId } = req.body;
+    const { type, amount, date, description, customerId, supplierId, paymentType, companyId, transactionCharge } = req.body;
     const numAmount = Number(amount);
     if (!numAmount || numAmount <= 0) {
       return res.status(400).json({ error: 'Valid positive amount is required' });
@@ -106,117 +107,145 @@ router.post('/cash-book/quick-entry', async (req: Request, res: Response) => {
     }
 
     const cleanDesc = description?.trim();
-    let createdPayment: any = null;
+    const rawCharge = Math.max(0, Number(transactionCharge || 0));
+    const feePaymentType: 'BANK' | 'MOBILE_MONEY' | null =
+      (type === 'BANK_DEPOSIT' || type === 'BANK_WITHDRAWAL')
+        ? 'BANK'
+        : ((type === 'CREDIT_COLLECTION' || type === 'CREDIT_PAYMENT') && (paymentType === 'BANK' || paymentType === 'MOBILE_MONEY'))
+          ? paymentType
+          : null;
+    const numCharge = feePaymentType ? rawCharge : 0;
 
-    if (type === 'BANK_DEPOSIT') {
-      // Cash out of store into bank
-      const finalDesc = cleanDesc 
-        ? `[BANK_DEPOSIT] Deposit store cash into bank: ${cleanDesc}` 
-        : `[BANK_DEPOSIT] Deposit store cash into bank`;
+    const createdPayment = await prisma.$transaction(async (tx) => {
+      let record: any = null;
 
-      createdPayment = await prisma.payment.create({
-        data: {
-          date: txDate,
-          paymentType: 'CASH',
-          direction: 'OUT',
-          amount: numAmount,
-          description: finalDesc,
-          companyId: companyId || undefined
-        }
-      });
-    } else if (type === 'BANK_WITHDRAWAL') {
-      // Cash into store from bank
-      const finalDesc = cleanDesc 
-        ? `[BANK_WITHDRAWAL] Withdraw cash from bank to store: ${cleanDesc}` 
-        : `[BANK_WITHDRAWAL] Withdraw cash from bank to store`;
+      if (type === 'BANK_DEPOSIT') {
+        // Cash out of store into bank
+        const finalDesc = cleanDesc 
+          ? `[BANK_DEPOSIT] Deposit store cash into bank: ${cleanDesc}` 
+          : `[BANK_DEPOSIT] Deposit store cash into bank`;
 
-      createdPayment = await prisma.payment.create({
-        data: {
-          date: txDate,
-          paymentType: 'CASH',
-          direction: 'IN',
-          amount: numAmount,
-          description: finalDesc,
-          companyId: companyId || undefined
-        }
-      });
-    } else if (type === 'CREDIT_COLLECTION') {
-      // Customer payment for credit sale
-      const finalDesc = cleanDesc 
-        ? `[CUSTOMER_RECEIPT] Received payment for credit sale: ${cleanDesc}` 
-        : `[CUSTOMER_RECEIPT] Received payment for credit sale`;
+        record = await tx.payment.create({
+          data: {
+            date: txDate,
+            paymentType: 'CASH',
+            direction: 'OUT',
+            amount: numAmount,
+            transactionCharge: numCharge,
+            description: finalDesc,
+            companyId: companyId || undefined
+          }
+        });
+      } else if (type === 'BANK_WITHDRAWAL') {
+        // Cash into store from bank
+        const finalDesc = cleanDesc 
+          ? `[BANK_WITHDRAWAL] Withdraw cash from bank to store: ${cleanDesc}` 
+          : `[BANK_WITHDRAWAL] Withdraw cash from bank to store`;
 
-      createdPayment = await prisma.payment.create({
-        data: {
-          date: txDate,
-          paymentType: (paymentType as any) || 'CASH',
-          direction: 'IN',
-          amount: numAmount,
-          customerId: customerId || null,
-          description: finalDesc,
-          companyId: companyId || undefined
-        }
-      });
-    } else if (type === 'CREDIT_PAYMENT') {
-      // Supplier payout for credit purchase
-      const finalDesc = cleanDesc 
-        ? `[SUPPLIER_PAYOUT] Payment to supplier for purchase: ${cleanDesc}` 
-        : `[SUPPLIER_PAYOUT] Payment to supplier for purchase`;
+        record = await tx.payment.create({
+          data: {
+            date: txDate,
+            paymentType: 'CASH',
+            direction: 'IN',
+            amount: numAmount,
+            transactionCharge: numCharge,
+            description: finalDesc,
+            companyId: companyId || undefined
+          }
+        });
+      } else if (type === 'CREDIT_COLLECTION') {
+        // Customer payment for credit sale
+        const finalDesc = cleanDesc 
+          ? `[CUSTOMER_RECEIPT] Received payment for credit sale: ${cleanDesc}` 
+          : `[CUSTOMER_RECEIPT] Received payment for credit sale`;
 
-      createdPayment = await prisma.payment.create({
-        data: {
-          date: txDate,
-          paymentType: (paymentType as any) || 'CASH',
-          direction: 'OUT',
-          amount: numAmount,
-          supplierId: supplierId || null,
-          description: finalDesc,
-          companyId: companyId || undefined
-        }
-      });
-    } else if (type === 'OPENING_BALANCE' || type === 'CAPITAL_INFLOW') {
-      // Starting opening balance or capital inflow into store cash
-      const finalDesc = cleanDesc 
-        ? `[CAPITAL_INFLOW] Capital Inflow / Starting Opening Cash: ${cleanDesc}` 
-        : `[CAPITAL_INFLOW] Capital Inflow / Starting Opening Cash`;
+        record = await tx.payment.create({
+          data: {
+            date: txDate,
+            paymentType: (paymentType as any) || 'CASH',
+            direction: 'IN',
+            amount: numAmount,
+            transactionCharge: numCharge,
+            customerId: customerId || null,
+            description: finalDesc,
+            companyId: companyId || undefined
+          }
+        });
+      } else if (type === 'CREDIT_PAYMENT') {
+        // Supplier payout for credit purchase
+        const finalDesc = cleanDesc 
+          ? `[SUPPLIER_PAYOUT] Payment to supplier for purchase: ${cleanDesc}` 
+          : `[SUPPLIER_PAYOUT] Payment to supplier for purchase`;
 
-      createdPayment = await prisma.payment.create({
-        data: {
-          date: txDate,
-          paymentType: (paymentType as any) || 'CASH',
-          direction: 'IN',
-          amount: numAmount,
-          description: finalDesc,
-          companyId: companyId || undefined
-        }
-      });
-    } else if (type === 'EXPENSE') {
-      const expDesc = cleanDesc || 'Store Operating Expense';
-      createdPayment = await prisma.expense.create({
-        data: {
-          date: txDate,
-          description: expDesc,
-          amount: numAmount,
-          paymentType: (paymentType as any) || 'CASH',
-          companyId: companyId || undefined
-        }
-      });
-    } else {
-      const finalDesc = cleanDesc 
-        ? `[CASH_MOVEMENT] Cash movement: ${cleanDesc}` 
-        : `[CASH_MOVEMENT] Cash Movement Entry`;
+        record = await tx.payment.create({
+          data: {
+            date: txDate,
+            paymentType: (paymentType as any) || 'CASH',
+            direction: 'OUT',
+            amount: numAmount,
+            transactionCharge: numCharge,
+            supplierId: supplierId || null,
+            description: finalDesc,
+            companyId: companyId || undefined
+          }
+        });
+      } else if (type === 'OPENING_BALANCE' || type === 'CAPITAL_INFLOW') {
+        // Starting opening balance or capital inflow into store cash
+        const finalDesc = cleanDesc 
+          ? `[CAPITAL_INFLOW] Capital Inflow / Starting Opening Cash: ${cleanDesc}` 
+          : `[CAPITAL_INFLOW] Capital Inflow / Starting Opening Cash`;
 
-      createdPayment = await prisma.payment.create({
-        data: {
+        record = await tx.payment.create({
+          data: {
+            date: txDate,
+            paymentType: (paymentType as any) || 'CASH',
+            direction: 'IN',
+            amount: numAmount,
+            description: finalDesc,
+            companyId: companyId || undefined
+          }
+        });
+      } else if (type === 'EXPENSE') {
+        const expDesc = cleanDesc || 'Store Operating Expense';
+        record = await tx.expense.create({
+          data: {
+            date: txDate,
+            description: expDesc,
+            amount: numAmount,
+            paymentType: (paymentType as any) || 'CASH',
+            companyId: companyId || undefined
+          }
+        });
+      } else {
+        const finalDesc = cleanDesc 
+          ? `[CASH_MOVEMENT] Cash movement: ${cleanDesc}` 
+          : `[CASH_MOVEMENT] Cash Movement Entry`;
+
+        record = await tx.payment.create({
+          data: {
+            date: txDate,
+            paymentType: (paymentType as any) || 'CASH',
+            direction: 'IN',
+            amount: numAmount,
+            description: finalDesc,
+            companyId: companyId || undefined
+          }
+        });
+      }
+
+      if (type !== 'EXPENSE' && numCharge > 0 && feePaymentType && record?.id) {
+        await createPaymentChargeExpense(tx, {
           date: txDate,
-          paymentType: (paymentType as any) || 'CASH',
-          direction: 'IN',
-          amount: numAmount,
-          description: finalDesc,
-          companyId: companyId || undefined
-        }
-      });
-    }
+          paymentType: feePaymentType,
+          chargeAmount: numCharge,
+          companyId: companyId || null,
+          paymentId: record.id,
+          notesLabel: `Cash Book (${type})${cleanDesc ? ` - ${cleanDesc}` : ''}`,
+        });
+      }
+
+      return record;
+    });
 
     res.status(201).json(createdPayment);
   } catch (error: any) {
@@ -236,6 +265,7 @@ router.delete('/cash-book/entry/:id', async (req: Request, res: Response) => {
     if (payment) {
       if (permanent === 'true') {
         await prisma.$transaction(async (tx) => {
+          await syncPaymentChargeExpenses(tx, id, 'delete');
           await tx.cashLedger.deleteMany({ where: { paymentId: id } });
           await tx.payment.delete({ where: { id } });
         });
@@ -249,6 +279,7 @@ router.delete('/cash-book/entry/:id', async (req: Request, res: Response) => {
         : `[CANCELLED] ${currentDesc}`;
 
       await prisma.$transaction(async (tx) => {
+        await syncPaymentChargeExpenses(tx, id, 'cancel');
         await tx.cashLedger.deleteMany({ where: { paymentId: id } });
         await tx.payment.update({
           where: { id },
@@ -303,9 +334,12 @@ router.post('/cash-book/entry/:id/restore', async (req: Request, res: Response) 
       const currentDesc = payment.description || '';
       const restoredDesc = currentDesc.replace(/^\[CANCELLED\]\s*/, '').trim();
 
-      await prisma.payment.update({
-        where: { id },
-        data: { description: restoredDesc }
+      await prisma.$transaction(async (tx) => {
+        await tx.payment.update({
+          where: { id },
+          data: { description: restoredDesc }
+        });
+        await syncPaymentChargeExpenses(tx, id, 'restore');
       });
 
       return res.json({ success: true, message: 'Movement restored successfully' });

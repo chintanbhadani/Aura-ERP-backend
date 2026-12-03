@@ -6,6 +6,7 @@ import path from 'path';
 import fs from 'fs';
 import logger from '../utils/logger';
 import { syncProductQuantitiesWithLedger } from './inventory.routes';
+import { ensureExpenseMasterDescription, getChargeDescriptionForPaymentType } from '../utils/paymentChargeExpense';
 
 const upload = multer({ storage: multer.memoryStorage() });
 
@@ -38,6 +39,8 @@ async function ensureInvoiceColumns() {
   try {
     await prisma.$executeRawUnsafe(`ALTER TABLE "Invoice" ADD COLUMN IF NOT EXISTS "shippingCharge" DECIMAL(10, 2) DEFAULT 0;`);
     await prisma.$executeRawUnsafe(`ALTER TABLE "Invoice" ADD COLUMN IF NOT EXISTS "laborCost" DECIMAL(10, 2) DEFAULT 0;`);
+    await prisma.$executeRawUnsafe(`ALTER TABLE "Invoice" ADD COLUMN IF NOT EXISTS "transactionCharge" DECIMAL(10, 2) DEFAULT 0;`);
+    await prisma.$executeRawUnsafe(`ALTER TABLE "Payment" ADD COLUMN IF NOT EXISTS "transactionCharge" DECIMAL(10, 2) DEFAULT 0;`);
     await prisma.$executeRawUnsafe(`ALTER TABLE "Invoice" ADD COLUMN IF NOT EXISTS "status" TEXT DEFAULT 'Draft';`);
     await prisma.$executeRawUnsafe(`ALTER TABLE "Invoice" ADD COLUMN IF NOT EXISTS "amendedFrom" TEXT;`);
     await prisma.$executeRawUnsafe(`ALTER TABLE "Invoice" ADD COLUMN IF NOT EXISTS "companyId" TEXT;`);
@@ -119,6 +122,16 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
   const existingLabor = existingExpenses.find((e: any) => 
     e.description.toLowerCase().includes('labor') || e.notes?.toLowerCase().includes('labor')
   );
+  const existingTxFee = existingExpenses.find((e: any) => {
+    const desc = (e.description || '').toLowerCase();
+    const notes = (e.notes || '').toLowerCase();
+    return (
+      desc.includes('bank transfer charge') ||
+      desc.includes('mobile money charge') ||
+      notes.includes('bank transfer charge') ||
+      notes.includes('mobile money charge')
+    );
+  });
 
   // 1. Shipping Charge
   if (shippingCharge > 0) {
@@ -183,7 +196,55 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
   } else if (existingLabor) {
     await tx.expense.delete({ where: { id: existingLabor.id } });
   }
+
+  // 3. Bank Transfer / Mobile Money Transaction Charge (always paid from Bank/MoMo as an Expense)
+  const transactionCharge = Math.max(0, Number(invoice.transactionCharge || 0));
+  let feePaymentType: 'BANK' | 'MOBILE_MONEY' | null = null;
+  if (invoice.paymentType === 'MOBILE_MONEY') {
+    feePaymentType = 'MOBILE_MONEY';
+  } else if (invoice.paymentType === 'BANK') {
+    feePaymentType = 'BANK';
+  } else if (invoice.paymentType === 'PARTIAL') {
+    const bankAmt = Number(invoice.bankAmount || 0);
+    const mmAmt = Number(invoice.mobileMoneyAmount || 0);
+    if (mmAmt > 0 && bankAmt <= 0) feePaymentType = 'MOBILE_MONEY';
+    else if (bankAmt > 0) feePaymentType = 'BANK';
+  }
+
+  if (transactionCharge > 0 && feePaymentType) {
+    const feeDesc = getChargeDescriptionForPaymentType(feePaymentType);
+    const feeNotes = `${refTag} Reference: ${invoiceNumber} (${typeLabel}) - ${feeDesc}`;
+    await ensureExpenseMasterDescription(tx, feeDesc);
+    if (existingTxFee) {
+      await tx.expense.update({
+        where: { id: existingTxFee.id },
+        data: {
+          date: invoice.date,
+          description: feeDesc,
+          amount: transactionCharge,
+          paymentType: feeTypeOrNull(feePaymentType),
+          companyId: invoice.companyId || null,
+          notes: feeNotes,
+        },
+      });
+    } else {
+      await tx.expense.create({
+        data: {
+          date: invoice.date,
+          description: feeDesc,
+          amount: transactionCharge,
+          paymentType: feeTypeOrNull(feePaymentType),
+          companyId: invoice.companyId || null,
+          notes: feeNotes,
+        },
+      });
+    }
+  } else if (existingTxFee) {
+    await tx.expense.delete({ where: { id: existingTxFee.id } });
+  }
 }
+
+const feeTypeOrNull = (t: 'BANK' | 'MOBILE_MONEY'): PaymentType => t as PaymentType;
 
 // Background sync for historical submitted invoices with shipping/labor charges
 async function syncExistingInvoiceExpenses() {
@@ -632,6 +693,7 @@ router.post('/', async (req: Request, res: Response) => {
       attachments,
       shippingCharge,
       laborCost,
+      transactionCharge,
       status,
       invoiceNumber: requestedInvoiceNumber,
       amendedFrom,
@@ -672,6 +734,9 @@ router.post('/', async (req: Request, res: Response) => {
 
     const numShippingCharge = Number(shippingCharge || 0);
     const numLaborCost = Number(laborCost || 0);
+    const numTransactionCharge = (paymentType === 'BANK' || paymentType === 'MOBILE_MONEY' || paymentType === 'PARTIAL')
+      ? Math.max(0, Number(transactionCharge || 0))
+      : 0;
     const itemsTotal = items.reduce(
       (sum: number, item: any) => sum + Number(item.quantity) * Number(item.unitPrice),
       0
@@ -864,6 +929,7 @@ router.post('/', async (req: Request, res: Response) => {
           totalAmount,
           shippingCharge: numShippingCharge,
           laborCost: numLaborCost,
+          transactionCharge: numTransactionCharge,
           customerId: type === 'SALES' ? effectiveCustomerId : null,
           supplierId: type === 'PURCHASE' ? effectiveSupplierId : null,
           companyId: effectiveCompanyId || null,
@@ -1082,6 +1148,7 @@ router.put('/:id', async (req: Request, res: Response) => {
       attachments,
       shippingCharge,
       laborCost,
+      transactionCharge,
       status
     } = req.body;
 
@@ -1132,6 +1199,13 @@ router.put('/:id', async (req: Request, res: Response) => {
     const numLaborCost = laborCost !== undefined
       ? Number(laborCost || 0)
       : Number((existingInvoice as any).laborCost || 0);
+    const effectivePaymentType = paymentType || existingInvoice.paymentType;
+    const rawTxCharge = transactionCharge !== undefined
+      ? Number(transactionCharge || 0)
+      : Number((existingInvoice as any).transactionCharge || 0);
+    const numTransactionCharge = (effectivePaymentType === 'BANK' || effectivePaymentType === 'MOBILE_MONEY' || effectivePaymentType === 'PARTIAL')
+      ? Math.max(0, rawTxCharge)
+      : 0;
     const itemsTotal = items.reduce(
       (sum: number, item: any) => sum + Number(item.quantity) * Number(item.unitPrice),
       0
@@ -1308,6 +1382,7 @@ router.put('/:id', async (req: Request, res: Response) => {
           totalAmount,
           shippingCharge: numShippingCharge,
           laborCost: numLaborCost,
+          transactionCharge: numTransactionCharge,
           customerId: type === 'SALES' ? effectiveCustomerId : null,
           supplierId: type === 'PURCHASE' ? effectiveSupplierId : null,
           companyId: companyId !== undefined ? (companyId || null) : undefined,

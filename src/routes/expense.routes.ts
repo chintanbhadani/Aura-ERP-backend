@@ -23,7 +23,9 @@ const DEFAULT_DESCRIPTIONS = [
   'DELEVARY NOTE',
   'AIRTIME',
   'SHIPPING CHARGE',
-  'LABOR COST'
+  'LABOR COST',
+  'BANK TRANSFER CHARGE',
+  'MOBILE MONEY CHARGE'
 ];
 
 // GET all expenses
@@ -275,8 +277,13 @@ router.put('/:id', async (req: Request, res: Response) => {
 router.delete('/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    await prisma.expense.delete({
-      where: { id },
+    await prisma.$transaction(async (tx) => {
+      await tx.cashLedger.deleteMany({
+        where: { expenseId: id },
+      });
+      await tx.expense.delete({
+        where: { id },
+      });
     });
     res.status(204).send();
   } catch (error) {
