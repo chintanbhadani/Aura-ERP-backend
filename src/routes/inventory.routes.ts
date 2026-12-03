@@ -196,7 +196,7 @@ router.get('/stock-as-of-date', async (req: Request, res: Response) => {
           SELECT SUM(sl."quantityChange") 
           FROM "StockLedger" sl 
           WHERE sl."productId" = p.id AND sl.date <= ${endOfDay}::TIMESTAMP
-        ), 0)::INTEGER AS "ledgerSumAtDate",
+        ), 0)::DOUBLE PRECISION AS "ledgerSumAtDate",
         -- Earliest stock arrival date in the FUTURE (after target date)
         (
           SELECT MIN(d.dt) FROM (
@@ -602,10 +602,10 @@ router.post('/', async (req: Request, res: Response) => {
       ? parseFloat(data.selling_price)
       : 0;
     const min_stock = data.min_stock !== undefined && data.min_stock !== null && data.min_stock !== ''
-      ? parseInt(data.min_stock)
+      ? parseFloat(data.min_stock)
       : 0;
     const initialQty = data.quantity !== undefined && data.quantity !== null && data.quantity !== ''
-      ? parseInt(data.quantity)
+      ? parseFloat(data.quantity)
       : 0;
 
     let categoryId = typeof data.categoryId === 'object' && data.categoryId ? data.categoryId.id : (data.categoryId || null);
@@ -676,6 +676,7 @@ router.post('/', async (req: Request, res: Response) => {
           invoiceDate: null,
           location: data.location || '',
           status: statusVal,
+          allowDecimal: data.allowDecimal !== undefined ? Boolean(data.allowDecimal) : false,
           imageUrl: data.imageUrl || null,
           attachments: data.attachments || null,
         },
@@ -809,7 +810,7 @@ router.put('/:id', async (req: Request, res: Response) => {
     const product = await prisma.$transaction(async (tx) => {
       let finalQuantity: number | undefined = undefined;
       if (data.quantity !== undefined && data.quantity !== null && data.quantity !== '') {
-        const newQty = parseInt(data.quantity);
+        const newQty = Math.round((parseFloat(data.quantity) || 0) * 10000) / 10000;
         finalQuantity = newQty;
 
         const ledgerAgg: any = await tx.$queryRaw`
@@ -855,7 +856,7 @@ router.put('/:id', async (req: Request, res: Response) => {
           quantity: finalQuantity,
           cost_price: data.cost_price !== undefined && data.cost_price !== null && data.cost_price !== '' ? parseFloat(data.cost_price) : undefined,
           selling_price: data.selling_price !== undefined && data.selling_price !== null && data.selling_price !== '' ? parseFloat(data.selling_price) : undefined,
-          min_stock: data.min_stock !== undefined && data.min_stock !== null && data.min_stock !== '' ? parseInt(data.min_stock) : undefined,
+          min_stock: data.min_stock !== undefined && data.min_stock !== null && data.min_stock !== '' ? parseFloat(data.min_stock) : undefined,
           categoryId,
           supplierId,
           unitId,
@@ -864,6 +865,7 @@ router.put('/:id', async (req: Request, res: Response) => {
           invoiceDate: data.invoiceDate ? new Date(data.invoiceDate) : undefined,
           location: data.location !== undefined ? data.location : undefined,
           status: statusVal,
+          allowDecimal: data.allowDecimal !== undefined ? Boolean(data.allowDecimal) : undefined,
           imageUrl: data.imageUrl !== undefined ? data.imageUrl : undefined,
           attachments: data.attachments !== undefined ? data.attachments : undefined,
         },
@@ -1014,10 +1016,10 @@ router.post('/bulk-upload', upload.single('file'), async (req: Request, res: Res
           where: { sku: row.sku.toString() },
           update: {
             name: row.name,
-            quantity: parseInt(row.quantity),
+            quantity: parseFloat(row.quantity) || 0,
             cost_price: parseFloat(row.cost_price),
             selling_price: parseFloat(row.selling_price),
-            min_stock: parseInt(row.min_stock) || 0,
+            min_stock: parseFloat(row.min_stock) || 0,
             categoryId: category.id,
             supplierId: supplier.id,
             unitId: unit?.id || null,
@@ -1029,10 +1031,10 @@ router.post('/bulk-upload', upload.single('file'), async (req: Request, res: Res
           create: {
             sku: row.sku.toString(),
             name: row.name,
-            quantity: parseInt(row.quantity),
+            quantity: parseFloat(row.quantity) || 0,
             cost_price: parseFloat(row.cost_price),
             selling_price: parseFloat(row.selling_price),
-            min_stock: parseInt(row.min_stock) || 0,
+            min_stock: parseFloat(row.min_stock) || 0,
             categoryId: category.id,
             supplierId: supplier.id,
             unitId: unit?.id || null,
@@ -1044,7 +1046,7 @@ router.post('/bulk-upload', upload.single('file'), async (req: Request, res: Res
         });
 
         // Ensure StockLedger tracks initial quantity
-        const initialQty = parseInt(row.quantity) || 0;
+        const initialQty = parseFloat(row.quantity) || 0;
         if (initialQty > 0) {
           const ledgerAgg = await prisma.stockLedger.aggregate({
             where: { productId: upsertedProduct.id },
@@ -1178,11 +1180,11 @@ router.post('/bulk-import', async (req: Request, res: Response) => {
           ? parseFloat(row.selling_price)
           : (row.sellingPrice !== undefined ? parseFloat(row.sellingPrice) : 0);
         const min_stock = row.min_stock !== undefined && row.min_stock !== null && row.min_stock !== ''
-          ? parseInt(row.min_stock)
-          : (row.minStock !== undefined ? parseInt(row.minStock) : 0);
+          ? parseFloat(row.min_stock)
+          : (row.minStock !== undefined ? parseFloat(row.minStock) : 0);
         const quantity = row.quantity !== undefined && row.quantity !== null && row.quantity !== ''
-          ? parseInt(row.quantity)
-          : (row.qty !== undefined ? parseInt(row.qty) : 0);
+          ? parseFloat(row.quantity)
+          : (row.qty !== undefined ? parseFloat(row.qty) : 0);
 
         const location = (row.location || row.binLocation || row['Bin Location'] || '').toString().trim();
         const status = row.status === 'Inactive' || row.disabled === true || row.disabled === 'Yes' ? 'Inactive' : 'Active';

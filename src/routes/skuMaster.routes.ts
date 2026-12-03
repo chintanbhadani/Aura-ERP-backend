@@ -58,6 +58,7 @@ router.get('/', async (req: Request, res: Response) => {
       subPartOf: p.subPartOf,
       status: p.status,
       disabled: p.status === 'Inactive',
+      allowDecimal: Boolean(p.allowDecimal),
       location: p.location,
       min_stock: p.min_stock,
       createdAt: p.createdAt,

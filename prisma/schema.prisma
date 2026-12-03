@@ -42,12 +42,13 @@ model Product {
   id            String        @id @default(uuid())
   sku           String        @unique
   name          String
-  quantity      Int           @default(0)
+  quantity      Float         @default(0)
   cost_price    Decimal       @default(0) @db.Decimal(10, 2)
   selling_price Decimal       @default(0) @db.Decimal(10, 2)
-  min_stock     Int           @default(0)
+  min_stock     Float         @default(0)
   location      String?
   status        Status        @default(Active)
+  allowDecimal  Boolean       @default(false)
   categoryId    String?
   category      Category?     @relation(fields: [categoryId], references: [id])
   partOfId      String?
@@ -178,7 +179,7 @@ model InvoiceItem {
   invoice           Invoice  @relation(fields: [invoiceId], references: [id])
   productId         String
   product           Product  @relation(fields: [productId], references: [id])
-  quantity          Int
+  quantity          Float
   unitPrice         Decimal  @db.Decimal(10, 2)
   totalPrice        Decimal  @db.Decimal(10, 2)
   costPrice         Decimal? @db.Decimal(10, 2)
@@ -221,8 +222,8 @@ model StockLedger {
   product        Product  @relation(fields: [productId], references: [id])
   date           DateTime // The transaction/invoice date
   type           String // 'PURCHASE', 'SALES', 'INITIAL', 'ADJUSTMENT'
-  quantityChange Int
-  runningBalance Int
+  quantityChange Float
+  runningBalance Float
   invoiceId      String?
   invoice        Invoice? @relation(fields: [invoiceId], references: [id])
   createdAt      DateTime @default(now())
@@ -335,7 +336,7 @@ model StockCountSession {
   totalItems       Int              @default(0)
   matchedItems     Int              @default(0)
   discrepantItems  Int              @default(0)
-  netVarianceQty   Int              @default(0)
+  netVarianceQty   Float            @default(0)
   netVarianceValue Decimal          @default(0) @db.Decimal(12, 2)
   notes            String?
   reconciledAt     DateTime?
@@ -356,9 +357,9 @@ model StockCountItem {
   uom           String?
   location      String?
   costPrice     Decimal           @default(0) @db.Decimal(10, 2)
-  systemQty     Int               @default(0)
-  countedQty    Int?
-  varianceQty   Int               @default(0)
+  systemQty     Float             @default(0)
+  countedQty    Float?
+  varianceQty   Float             @default(0)
   varianceValue Decimal           @default(0) @db.Decimal(12, 2)
   status        String            @default("Pending") // Matched, Shortage, Surplus, Pending
   reason        String?

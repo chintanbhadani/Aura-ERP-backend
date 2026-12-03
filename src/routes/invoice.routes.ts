@@ -12,6 +12,26 @@ const upload = multer({ storage: multer.memoryStorage() });
 const router = Router();
 const prisma = new PrismaClient();
 
+const roundQty = (val: any): number => Math.round((Number(val) || 0) * 10000) / 10000;
+
+async function ensureFloatColumn(tableName: string, columnName: string) {
+  try {
+    const colInfo: any[] = await prisma.$queryRawUnsafe(
+      `SELECT data_type FROM information_schema.columns WHERE table_name = $1 AND column_name = $2 LIMIT 1`,
+      tableName,
+      columnName
+    );
+    if (colInfo?.[0]?.data_type === 'integer') {
+      await prisma.$executeRawUnsafe(
+        `ALTER TABLE "${tableName}" ALTER COLUMN "${columnName}" TYPE DOUBLE PRECISION USING "${columnName}"::DOUBLE PRECISION;`
+      );
+      logger.info(`[Schema Upgrade] Converted "${tableName}"."${columnName}" to DOUBLE PRECISION for decimal quantities.`);
+    }
+  } catch (err: any) {
+    logger.warn(`[Schema Upgrade] Could not convert "${tableName}"."${columnName}":`, err?.message || err);
+  }
+}
+
 let invoiceColumnsChecked = false;
 async function ensureInvoiceColumns() {
   if (invoiceColumnsChecked) return;
@@ -22,6 +42,19 @@ async function ensureInvoiceColumns() {
     await prisma.$executeRawUnsafe(`ALTER TABLE "Invoice" ADD COLUMN IF NOT EXISTS "amendedFrom" TEXT;`);
     await prisma.$executeRawUnsafe(`ALTER TABLE "Invoice" ADD COLUMN IF NOT EXISTS "companyId" TEXT;`);
     await prisma.$executeRawUnsafe(`UPDATE "Invoice" SET "status" = 'Draft' WHERE "status" IS NULL;`);
+
+    // Upgrade integer quantity columns to DOUBLE PRECISION so decimal quantities (e.g. 0.5 KG) never round to integers
+    await prisma.$executeRawUnsafe(`ALTER TABLE "Product" ADD COLUMN IF NOT EXISTS "allowDecimal" BOOLEAN NOT NULL DEFAULT false;`);
+    await ensureFloatColumn('Product', 'quantity');
+    await ensureFloatColumn('Product', 'min_stock');
+    await ensureFloatColumn('InvoiceItem', 'quantity');
+    await ensureFloatColumn('StockLedger', 'quantityChange');
+    await ensureFloatColumn('StockLedger', 'runningBalance');
+    await ensureFloatColumn('StockCountSession', 'netVarianceQty');
+    await ensureFloatColumn('StockCountItem', 'systemQty');
+    await ensureFloatColumn('StockCountItem', 'countedQty');
+    await ensureFloatColumn('StockCountItem', 'varianceQty');
+
     invoiceColumnsChecked = true;
     await syncExistingInvoiceExpenses();
   } catch (err: any) {
@@ -250,6 +283,7 @@ router.get('/available-batches/:productId', async (req: Request, res: Response) 
 
     const product = await prisma.product.findUnique({
       where: { id: productId },
+      include: { unit: true },
     });
 
     if (!product) {
@@ -475,6 +509,8 @@ router.get('/available-batches/:productId', async (req: Request, res: Response) 
       productId: product.id,
       productName: product.name,
       sku: product.sku,
+      uom: (product as any).unit?.name || 'Pcs',
+      allowDecimal: Boolean((product as any).allowDecimal),
       totalStock: product.quantity,
       defaultSellingPrice: Number(product.selling_price),
       batches,
@@ -501,7 +537,11 @@ router.get('/:id', async (req: Request, res: Response) => {
         company: true,
         items: {
           include: {
-            product: true,
+            product: {
+              include: {
+                unit: true,
+              },
+            },
           },
         },
       },
@@ -538,6 +578,36 @@ router.get('/:id', async (req: Request, res: Response) => {
     res.status(500).json({ error: 'Failed to fetch invoice' });
   }
 });
+
+const validateItemDecimalRules = async (items: any[]): Promise<string | null> => {
+  const productIds = Array.from(new Set(items.map((item: any) => item.productId).filter(Boolean)));
+  if (productIds.length === 0) return null;
+
+  const products = await prisma.product.findMany({
+    where: { id: { in: productIds } },
+    select: { id: true, name: true, allowDecimal: true },
+  });
+  const productMap = new Map(products.map((p: any) => [p.id, p]));
+
+  for (const item of items) {
+    const qty = roundQty(item.quantity);
+    if (!Number.isFinite(qty) || qty <= 0) continue;
+
+    const prod: any = productMap.get(item.productId);
+    if (prod && !prod.allowDecimal && Math.abs(qty - Math.round(qty)) > 1e-6) {
+      return `Decimal quantities are not allowed for "${prod.name}". Enable "Allow Decimal Quantities" on the item to use fractional quantities.`;
+    }
+    if (Array.isArray(item.poAllocations)) {
+      for (const alloc of item.poAllocations) {
+        const allocQty = roundQty(alloc.quantity);
+        if (prod && !prod.allowDecimal && Math.abs(allocQty - Math.round(allocQty)) > 1e-6) {
+          return `Decimal batch quantities are not allowed for "${prod.name}". Enable "Allow Decimal Quantities" on the item to use fractional quantities.`;
+        }
+      }
+    }
+  }
+  return null;
+};
 
 // POST create new invoice
 router.post('/', async (req: Request, res: Response) => {
@@ -580,6 +650,11 @@ router.post('/', async (req: Request, res: Response) => {
 
     if (type === 'PURCHASE' && !effectiveSupplierId) {
       return res.status(400).json({ error: 'Supplier is required for purchase invoice' });
+    }
+
+    const decimalError = await validateItemDecimalRules(items);
+    if (decimalError) {
+      return res.status(400).json({ error: decimalError });
     }
 
     let effectiveCompanyId = companyId;
@@ -719,7 +794,7 @@ router.post('/', async (req: Request, res: Response) => {
                   
                   UNION ALL
                   
-                  SELECT ${invoiceDate}::TIMESTAMP, ${quantityChange}::INTEGER
+                  SELECT ${invoiceDate}::TIMESTAMP, ${quantityChange}::DOUBLE PRECISION
               ),
               cumulative_calculation AS (
                   SELECT 
@@ -745,7 +820,7 @@ router.post('/', async (req: Request, res: Response) => {
                     
                     UNION ALL
                     
-                    SELECT ${invoiceDate}::TIMESTAMP, ${quantityChange}::INTEGER
+                    SELECT ${invoiceDate}::TIMESTAMP, ${quantityChange}::DOUBLE PRECISION
                 ),
                 cumulative_calculation AS (
                     SELECT 
@@ -1046,6 +1121,11 @@ router.put('/:id', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Supplier is required for purchase invoice' });
     }
 
+    const decimalError = await validateItemDecimalRules(items);
+    if (decimalError) {
+      return res.status(400).json({ error: decimalError });
+    }
+
     const numShippingCharge = shippingCharge !== undefined
       ? Number(shippingCharge || 0)
       : Number((existingInvoice as any).shippingCharge || 0);
@@ -1069,7 +1149,7 @@ router.put('/:id', async (req: Request, res: Response) => {
       if (!oldIsDraft) {
         for (const oldItem of existingInvoice.items) {
           if (!oldItem.productId) continue;
-          const oldQty = Math.round(Number(oldItem.quantity));
+          const oldQty = roundQty(oldItem.quantity);
           const revertQty = existingInvoice.type === 'PURCHASE' ? -oldQty : oldQty;
 
           await tx.$queryRaw`
@@ -1160,7 +1240,7 @@ router.put('/:id', async (req: Request, res: Response) => {
                 
                 UNION ALL
                 
-                SELECT ${invoiceDate}::TIMESTAMP, ${quantityChange}::INTEGER
+                SELECT ${invoiceDate}::TIMESTAMP, ${quantityChange}::DOUBLE PRECISION
             ),
             cumulative_calculation AS (
                 SELECT 
@@ -1186,7 +1266,7 @@ router.put('/:id', async (req: Request, res: Response) => {
                   
                   UNION ALL
                   
-                  SELECT ${invoiceDate}::TIMESTAMP, ${quantityChange}::INTEGER
+                  SELECT ${invoiceDate}::TIMESTAMP, ${quantityChange}::DOUBLE PRECISION
               ),
               cumulative_calculation AS (
                   SELECT 
@@ -1242,7 +1322,7 @@ router.put('/:id', async (req: Request, res: Response) => {
           items: {
             create: items.map((item: any) => ({
               productId: item.productId,
-              quantity: Math.round(Number(item.quantity)),
+              quantity: roundQty(item.quantity),
               unitPrice: Number(item.unitPrice),
               totalPrice: Number(item.quantity) * Number(item.unitPrice),
               costPrice: item.costPrice !== undefined && item.costPrice !== null ? Number(item.costPrice) : null,
@@ -1264,7 +1344,7 @@ router.put('/:id', async (req: Request, res: Response) => {
         const product = await tx.product.findUnique({ where: { id: item.productId } });
         if (!product) throw new Error(`Product with ID ${item.productId} not found`);
 
-        const itemQty = Math.round(Number(item.quantity));
+        const itemQty = roundQty(item.quantity);
         const quantityChange = type === 'PURCHASE' ? itemQty : -itemQty;
 
         const currentBalanceResult: any = await tx.$queryRaw`
@@ -2264,7 +2344,7 @@ router.post('/bulk-cancel', async (req: Request, res: Response) => {
               const cancelDate = new Date();
               for (const item of existingInvoice.items) {
                 if (!item.productId) continue;
-                const qty = Math.round(Number(item.quantity));
+                const qty = roundQty(item.quantity);
                 const revertQty = qty;
 
                 const currentBalanceResult: any = await tx.$queryRaw`
@@ -2352,7 +2432,7 @@ router.post('/bulk-cancel', async (req: Request, res: Response) => {
             for (const item of existingInvoice.items) {
               if (!item.productId) continue;
               const currentProd = await prisma.product.findUnique({ where: { id: item.productId } });
-              const purchaseQty = Math.round(Number(item.quantity));
+              const purchaseQty = roundQty(item.quantity);
               if (currentProd && currentProd.quantity < purchaseQty) {
                 errors.push(`Invoice ${existingInvoice.invoiceNumber}: Stock for "${currentProd.name}" is already reduced below purchased quantity.`);
                 hasStockIssue = true;
@@ -2367,7 +2447,7 @@ router.post('/bulk-cancel', async (req: Request, res: Response) => {
               const cancelDate = new Date();
               for (const item of existingInvoice.items) {
                 if (!item.productId) continue;
-                const qty = Math.round(Number(item.quantity));
+                const qty = roundQty(item.quantity);
                 const revertQty = -qty;
 
                 const currentBalanceResult: any = await tx.$queryRaw`
@@ -2537,7 +2617,7 @@ router.post('/:id/cancel', async (req: Request, res: Response) => {
           // Settle stock and maintain complete StockLedger audit trail
           for (const item of existingInvoice.items) {
             if (!item.productId) continue;
-            const qty = Math.round(Number(item.quantity));
+            const qty = roundQty(item.quantity);
             const revertQty = qty; // Sales deducted stock (-qty), so cancel adds it back (+qty)
 
             // Determine running balance before cancellation entry
@@ -2698,7 +2778,7 @@ router.post('/:id/cancel', async (req: Request, res: Response) => {
         for (const item of existingInvoice.items) {
           if (!item.productId) continue;
           const currentProd = await prisma.product.findUnique({ where: { id: item.productId } });
-          const purchaseQty = Math.round(Number(item.quantity));
+          const purchaseQty = roundQty(item.quantity);
           if (currentProd && currentProd.quantity < purchaseQty) {
             return res.status(400).json({
               error: `Cannot cancel Purchase Invoice: Stock for "${currentProd.name}" is already reduced to ${currentProd.quantity} (purchased: ${purchaseQty}). Items have already been consumed.`
@@ -2715,7 +2795,7 @@ router.post('/:id/cancel', async (req: Request, res: Response) => {
           // Settle stock and maintain complete StockLedger audit trail
           for (const item of existingInvoice.items) {
             if (!item.productId) continue;
-            const qty = Math.round(Number(item.quantity));
+            const qty = roundQty(item.quantity);
             const revertQty = -qty; // Purchase added stock (+qty), so cancel subtracts it (-qty)
 
             // Determine running balance before cancellation entry
@@ -2818,7 +2898,7 @@ router.delete('/:id', async (req: Request, res: Response) => {
       if (!wasDraft) {
         for (const item of existingInvoice.items) {
           if (!item.productId) continue;
-          const qty = Math.round(Number(item.quantity));
+          const qty = roundQty(item.quantity);
           const revertQty = existingInvoice.type === 'PURCHASE' ? -qty : qty;
 
           await tx.product.update({

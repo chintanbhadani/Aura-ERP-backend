@@ -1,0 +1,9 @@
+{"level":"info","message":"[Schema Upgrade] Converted \"Product\".\"quantity\" to DOUBLE PRECISION for decimal quantities.","timestamp":"2026-12-03T10:11:23.252Z"}
+{"level":"info","message":"[Schema Upgrade] Converted \"Product\".\"min_stock\" to DOUBLE PRECISION for decimal quantities.","timestamp":"2026-12-03T10:11:23.259Z"}
+{"level":"info","message":"[Schema Upgrade] Converted \"InvoiceItem\".\"quantity\" to DOUBLE PRECISION for decimal quantities.","timestamp":"2026-12-03T10:11:23.265Z"}
+{"level":"info","message":"[Schema Upgrade] Converted \"StockLedger\".\"quantityChange\" to DOUBLE PRECISION for decimal quantities.","timestamp":"2026-12-03T10:11:23.272Z"}
+{"level":"info","message":"[Schema Upgrade] Converted \"StockLedger\".\"runningBalance\" to DOUBLE PRECISION for decimal quantities.","timestamp":"2026-12-03T10:11:23.277Z"}
+{"level":"info","message":"[Schema Upgrade] Converted \"StockCountSession\".\"netVarianceQty\" to DOUBLE PRECISION for decimal quantities.","timestamp":"2026-12-03T10:11:23.284Z"}
+{"level":"info","message":"[Schema Upgrade] Converted \"StockCountItem\".\"systemQty\" to DOUBLE PRECISION for decimal quantities.","timestamp":"2026-12-03T10:11:23.289Z"}
+{"level":"info","message":"[Schema Upgrade] Converted \"StockCountItem\".\"countedQty\" to DOUBLE PRECISION for decimal quantities.","timestamp":"2026-12-03T10:11:23.293Z"}
+{"level":"info","message":"[Schema Upgrade] Converted \"StockCountItem\".\"varianceQty\" to DOUBLE PRECISION for decimal quantities.","timestamp":"2026-12-03T10:11:23.296Z"}
