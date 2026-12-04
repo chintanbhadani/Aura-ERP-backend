@@ -124,7 +124,9 @@ router.get('/:id/ledger', async (req: Request, res: Response) => {
     interface LedgerTx {
       id: string;
       date: string;
+      createdAt?: string;
       rawDate: Date;
+      rawCreatedAt?: Date;
       type: 'INVOICE' | 'PAYMENT';
       voucherType: string;
       refNo: string;
@@ -138,6 +140,8 @@ router.get('/:id/ledger', async (req: Request, res: Response) => {
       signedBalance?: number;
       balanceType?: 'DR' | 'CR' | 'SETTLED';
       status?: string;
+      isImmediate?: boolean;
+      isAdvance?: boolean;
       details?: any;
     }
 
@@ -165,7 +169,9 @@ router.get('/:id/ledger', async (req: Request, res: Response) => {
       txs.push({
         id: `inv-${inv.id}`,
         date: inv.date.toISOString(),
+        createdAt: inv.createdAt?.toISOString(),
         rawDate: new Date(inv.date),
+        rawCreatedAt: inv.createdAt ? new Date(inv.createdAt) : new Date(inv.date),
         type: 'INVOICE',
         voucherType: 'Purchase Invoice',
         refNo: inv.invoiceNumber,
@@ -199,9 +205,11 @@ router.get('/:id/ledger', async (req: Request, res: Response) => {
             txs.push({
               id: `pay-${p.id}`,
               date: p.date.toISOString(),
+              createdAt: p.createdAt?.toISOString(),
               rawDate: new Date(p.date),
+              rawCreatedAt: p.createdAt ? new Date(p.createdAt) : new Date(p.date),
               type: 'PAYMENT',
-              voucherType: 'Bill Payment',
+              voucherType: 'Bill Payment Paid',
               refNo: `PMT-${inv.invoiceNumber}`,
               invoiceId: inv.id,
               paymentId: p.id,
@@ -218,11 +226,14 @@ router.get('/:id/ledger', async (req: Request, res: Response) => {
         txs.push({
           id: `inv-pay-${inv.id}`,
           date: inv.date.toISOString(),
+          createdAt: inv.createdAt?.toISOString(),
           rawDate: new Date(inv.date),
+          rawCreatedAt: inv.createdAt ? new Date(inv.createdAt) : new Date(inv.date),
           type: 'PAYMENT',
           voucherType: 'Immediate Payment',
           refNo: `PMT-${inv.invoiceNumber}`,
           invoiceId: inv.id,
+          isImmediate: true,
           particulars: `Settled at bill creation via ${inv.paymentType}`,
           paymentMethod: inv.paymentType,
           debit: totalPaidAtInv,
@@ -239,16 +250,22 @@ router.get('/:id/ledger', async (req: Request, res: Response) => {
       if (pAmount <= 0) continue;
 
       const isPayment = p.direction === 'OUT';
+      const isAdvance = !p.invoiceId || (p.description || '').toLowerCase().includes('advance');
       txs.push({
         id: `pay-${p.id}`,
         date: p.date.toISOString(),
+        createdAt: p.createdAt?.toISOString(),
         rawDate: new Date(p.date),
+        rawCreatedAt: p.createdAt ? new Date(p.createdAt) : new Date(p.date),
         type: 'PAYMENT',
-        voucherType: isPayment ? 'Payment Made' : 'Supplier Refund',
+        voucherType: isPayment
+          ? (isAdvance ? 'Advance Paid to Supplier' : 'Payment Paid to Supplier')
+          : 'Supplier Refund',
+        isAdvance: isPayment && isAdvance,
         refNo: p.invoice?.invoiceNumber ? `PMT-${p.invoice.invoiceNumber}` : `PAY-${p.id.slice(0, 8).toUpperCase()}`,
         invoiceId: p.invoiceId || undefined,
         paymentId: p.id,
-        particulars: p.description || (isPayment ? 'Payment / Advance to supplier' : 'Refund received from supplier'),
+        particulars: p.description || (isPayment ? (isAdvance ? 'Advance payment paid to supplier' : 'Payment made to supplier') : 'Refund received from supplier'),
         paymentMethod: p.paymentType,
         debit: isPayment ? pAmount : 0,
         credit: isPayment ? 0 : pAmount,
@@ -256,10 +273,17 @@ router.get('/:id/ledger', async (req: Request, res: Response) => {
       });
     }
 
-    // Sort chronologically (if same timestamp, INVOICE before PAYMENT)
+    // Sort chronologically (date primary, exact creation time tie-breaker, invoice before its immediate payment)
     txs.sort((a, b) => {
-      const timeDiff = a.rawDate.getTime() - b.rawDate.getTime();
-      if (timeDiff !== 0) return timeDiff;
+      const dayA = new Date(a.rawDate); dayA.setHours(0, 0, 0, 0);
+      const dayB = new Date(b.rawDate); dayB.setHours(0, 0, 0, 0);
+      const dayDiff = dayA.getTime() - dayB.getTime();
+      if (dayDiff !== 0) return dayDiff;
+
+      const cA = a.rawCreatedAt ? a.rawCreatedAt.getTime() : a.rawDate.getTime();
+      const cB = b.rawCreatedAt ? b.rawCreatedAt.getTime() : b.rawDate.getTime();
+      if (cA !== cB) return cA - cB;
+
       if (a.type === 'INVOICE' && b.type === 'PAYMENT') return -1;
       if (a.type === 'PAYMENT' && b.type === 'INVOICE') return 1;
       return 0;

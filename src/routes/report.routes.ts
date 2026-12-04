@@ -1440,6 +1440,13 @@ router.get('/party-ledger', async (req: Request, res: Response) => {
       acc.netPending += r.pending;
       acc.totalCreditDue += r.creditDue;
       acc.totalAdvance += r.advance;
+      if (r.partyType === 'CUSTOMER') {
+        acc.customerCreditDue += r.creditDue;
+        acc.customerAdvance += r.advance;
+      } else if (r.partyType === 'SUPPLIER') {
+        acc.supplierCreditPayable += r.creditDue;
+        acc.supplierAdvance += r.advance;
+      }
       return acc;
     }, {
       totalCreditPurchase: 0,
@@ -1450,6 +1457,10 @@ router.get('/party-ledger', async (req: Request, res: Response) => {
       netPending: 0,
       totalCreditDue: 0,
       totalAdvance: 0,
+      customerCreditDue: 0,
+      customerAdvance: 0,
+      supplierCreditPayable: 0,
+      supplierAdvance: 0,
     });
 
     res.json({
