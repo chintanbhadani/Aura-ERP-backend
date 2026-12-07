@@ -6,7 +6,7 @@ import path from 'path';
 import fs from 'fs';
 import logger from '../utils/logger';
 import { syncProductQuantitiesWithLedger } from './inventory.routes';
-import { ensureExpenseMasterDescription, getChargeDescriptionForPaymentType } from '../utils/paymentChargeExpense';
+import { createPaymentChargeExpense, ensureExpenseMasterDescription, getChargeDescriptionForPaymentType, syncExpenseCashLedger } from '../utils/paymentChargeExpense';
 
 const upload = multer({ storage: multer.memoryStorage() });
 
@@ -87,19 +87,28 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
       });
       for (const exp of existingExpenses) {
         if (!exp.description.includes('[CANCELLED]')) {
-          await tx.expense.update({
+          const updatedExp = await tx.expense.update({
             where: { id: exp.id },
             data: { description: `[CANCELLED] ${exp.description}` }
           });
+          await syncExpenseCashLedger(tx, updatedExp);
         }
       }
     } else {
-      // Draft: remove any previously generated expenses
-      await tx.expense.deleteMany({
-        where: {
-          notes: { contains: refTag }
-        }
+      // Draft: remove any previously generated expenses & their ledger entries
+      const draftExpenses = await tx.expense.findMany({
+        where: { notes: { contains: refTag } },
+        select: { id: true }
       });
+      if (draftExpenses.length > 0) {
+        const draftIds = draftExpenses.map((e: any) => e.id);
+        for (const dExp of draftExpenses) {
+          await syncExpenseCashLedger(tx, { id: dExp.id, date: new Date(), amount: 0, paymentType: 'CASH', description: '[CANCELLED]' });
+        }
+        await tx.expense.deleteMany({
+          where: { id: { in: draftIds } }
+        });
+      }
     }
     return;
   }
@@ -128,8 +137,10 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
     return (
       desc.includes('bank transfer charge') ||
       desc.includes('mobile money charge') ||
+      desc.includes('airtel money charge') ||
       notes.includes('bank transfer charge') ||
-      notes.includes('mobile money charge')
+      notes.includes('mobile money charge') ||
+      notes.includes('airtel money charge')
     );
   });
 
@@ -138,7 +149,7 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
     const shippingDesc = 'Shipping Charge';
     const shippingNotes = `${refTag} Reference: ${invoiceNumber} (${typeLabel}) - Shipping Charge`;
     if (existingShipping) {
-      await tx.expense.update({
+      const saved = await tx.expense.update({
         where: { id: existingShipping.id },
         data: {
           date: invoice.date,
@@ -149,8 +160,9 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
           notes: shippingNotes
         }
       });
+      await syncExpenseCashLedger(tx, saved);
     } else {
-      await tx.expense.create({
+      const saved = await tx.expense.create({
         data: {
           date: invoice.date,
           description: shippingDesc,
@@ -160,8 +172,10 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
           notes: shippingNotes
         }
       });
+      await syncExpenseCashLedger(tx, saved);
     }
   } else if (existingShipping) {
+    await syncExpenseCashLedger(tx, { ...existingShipping, amount: 0 });
     await tx.expense.delete({ where: { id: existingShipping.id } });
   }
 
@@ -170,7 +184,7 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
     const laborDesc = 'Labor Cost';
     const laborNotes = `${refTag} Reference: ${invoiceNumber} (${typeLabel}) - Labor Cost`;
     if (existingLabor) {
-      await tx.expense.update({
+      const saved = await tx.expense.update({
         where: { id: existingLabor.id },
         data: {
           date: invoice.date,
@@ -181,8 +195,9 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
           notes: laborNotes
         }
       });
+      await syncExpenseCashLedger(tx, saved);
     } else {
-      await tx.expense.create({
+      const saved = await tx.expense.create({
         data: {
           date: invoice.date,
           description: laborDesc,
@@ -192,8 +207,10 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
           notes: laborNotes
         }
       });
+      await syncExpenseCashLedger(tx, saved);
     }
   } else if (existingLabor) {
+    await syncExpenseCashLedger(tx, { ...existingLabor, amount: 0 });
     await tx.expense.delete({ where: { id: existingLabor.id } });
   }
 
@@ -216,7 +233,7 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
     const feeNotes = `${refTag} Reference: ${invoiceNumber} (${typeLabel}) - ${feeDesc}`;
     await ensureExpenseMasterDescription(tx, feeDesc);
     if (existingTxFee) {
-      await tx.expense.update({
+      const saved = await tx.expense.update({
         where: { id: existingTxFee.id },
         data: {
           date: invoice.date,
@@ -227,8 +244,9 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
           notes: feeNotes,
         },
       });
+      await syncExpenseCashLedger(tx, saved);
     } else {
-      await tx.expense.create({
+      const saved = await tx.expense.create({
         data: {
           date: invoice.date,
           description: feeDesc,
@@ -238,15 +256,17 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
           notes: feeNotes,
         },
       });
+      await syncExpenseCashLedger(tx, saved);
     }
   } else if (existingTxFee) {
+    await syncExpenseCashLedger(tx, { ...existingTxFee, amount: 0 });
     await tx.expense.delete({ where: { id: existingTxFee.id } });
   }
 }
 
 const feeTypeOrNull = (t: 'BANK' | 'MOBILE_MONEY'): PaymentType => t as PaymentType;
 
-// Background sync for historical submitted invoices with shipping/labor charges
+// Background sync for historical submitted invoices with shipping/labor/transaction charges
 async function syncExistingInvoiceExpenses() {
   try {
     const submittedInvoices = await prisma.invoice.findMany({
@@ -254,7 +274,8 @@ async function syncExistingInvoiceExpenses() {
         status: { in: ['Submitted', 'Paid', 'Partially Paid'] },
         OR: [
           { shippingCharge: { gt: 0 } },
-          { laborCost: { gt: 0 } }
+          { laborCost: { gt: 0 } },
+          { transactionCharge: { gt: 0 } }
         ]
       }
     });

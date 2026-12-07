@@ -1,32 +1,28 @@
 import { Router, Request, Response } from 'express';
 import { PrismaClient } from '@prisma/client';
+import { syncExpenseCashLedger } from '../utils/paymentChargeExpense';
 
 const router = Router();
 const prisma = new PrismaClient();
 
-const DEFAULT_DESCRIPTIONS = [
-  'BODA',
-  'VISITING CARD',
-  'OFFLOADING',
-  'INTERNET RECHARGE',
-  'CEMENT OFFLOADING',
-  'UNBS WEING SCAL',
-  'YAKA',
-  'LUNCH',
-  'TIN NUMBER',
-  'TRANSPORT',
-  'CEMENT TRANSPORT',
-  'CEMENT LOADING',
-  'FUEL',
-  'KAVERA',
-  'BANER PRINTING',
-  'DELEVARY NOTE',
-  'AIRTIME',
-  'SHIPPING CHARGE',
-  'LABOR COST',
-  'BANK TRANSFER CHARGE',
-  'MOBILE MONEY CHARGE'
-];
+let expenseColumnsEnsured = false;
+
+async function ensureExpenseColumns() {
+  if (expenseColumnsEnsured) return;
+  try {
+    await prisma.$executeRawUnsafe(`ALTER TABLE "Expense" ADD COLUMN IF NOT EXISTS "imageUrl" TEXT;`);
+    await prisma.$executeRawUnsafe(`ALTER TABLE "Expense" ADD COLUMN IF NOT EXISTS "attachments" JSONB;`);
+    await prisma.$executeRawUnsafe(`ALTER TABLE "Expense" ADD COLUMN IF NOT EXISTS "tags" TEXT;`);
+    await prisma.$executeRawUnsafe(`ALTER TABLE "ExpenseMaster" ADD COLUMN IF NOT EXISTS "imageUrl" TEXT;`);
+    await prisma.$executeRawUnsafe(`ALTER TABLE "ExpenseMaster" ADD COLUMN IF NOT EXISTS "attachments" JSONB;`);
+    await prisma.$executeRawUnsafe(`ALTER TABLE "ExpenseMaster" ADD COLUMN IF NOT EXISTS "tags" TEXT;`);
+    expenseColumnsEnsured = true;
+  } catch (err) {
+    console.error('Error ensuring Expense columns:', err);
+  }
+}
+
+void ensureExpenseColumns();
 
 // GET all expenses
 router.get('/', async (req: Request, res: Response) => {
@@ -67,6 +63,243 @@ router.get('/', async (req: Request, res: Response) => {
   }
 });
 
+// GET expense descriptions autocomplete options (must be defined BEFORE /:id)
+router.get('/descriptions', async (req: Request, res: Response) => {
+  try {
+    const masterItems = await prisma.expenseMaster.findMany({
+      orderBy: { description: 'asc' },
+    });
+
+    const distinctExpenses = await prisma.expense.findMany({
+      select: { description: true },
+      distinct: ['description'],
+    });
+
+    const seenLower = new Set<string>();
+    const combined: string[] = [];
+
+    const addOption = (raw?: string | null) => {
+      const clean = (raw || '').trim();
+      if (!clean || clean.startsWith('[CANCELLED]')) return;
+      const lower = clean.toLowerCase();
+      if (seenLower.has(lower)) return;
+      seenLower.add(lower);
+      combined.push(clean);
+    };
+
+    masterItems.forEach(m => addOption(m.description));
+    distinctExpenses.forEach(e => addOption(e.description));
+
+    const result = combined
+      .sort((a, b) => a.localeCompare(b))
+      .map(desc => ({
+        id: desc,
+        description: desc,
+        name: desc,
+      }));
+
+    res.json(result);
+  } catch (error) {
+    console.error('Error fetching expense descriptions:', error);
+    res.status(500).json({ error: 'Failed to fetch expense descriptions' });
+  }
+});
+
+// ==================== EXPENSE MASTER CRUD (must be defined BEFORE /:id) ====================
+router.get('/master', async (req: Request, res: Response) => {
+  try {
+    await ensureExpenseColumns();
+    const { search } = req.query;
+    const masterItems = await prisma.expenseMaster.findMany({
+      where: search
+        ? {
+            description: {
+              contains: String(search),
+              mode: 'insensitive',
+            },
+          }
+        : undefined,
+      orderBy: { description: 'asc' },
+    });
+
+    const expenseCounts = await prisma.expense.groupBy({
+      by: ['description'],
+      _count: { id: true },
+    });
+    const countMap = new Map<string, number>();
+    expenseCounts.forEach((row) => {
+      if (row.description) {
+        countMap.set(row.description.trim().toLowerCase(), row._count.id);
+      }
+    });
+
+    const enriched = masterItems.map((item) => ({
+      ...item,
+      usageCount: countMap.get(item.description.trim().toLowerCase()) || 0,
+    }));
+
+    res.json(enriched);
+  } catch (error) {
+    console.error('Error fetching expense master list:', error);
+    res.status(500).json({ error: 'Failed to fetch expense master list' });
+  }
+});
+
+router.get('/master/:id', async (req: Request, res: Response) => {
+  try {
+    await ensureExpenseColumns();
+    const { id } = req.params;
+    const item = await prisma.expenseMaster.findUnique({ where: { id } });
+    if (!item) {
+      return res.status(404).json({ error: 'Expense master item not found' });
+    }
+    const usageCount = await prisma.expense.count({
+      where: {
+        description: {
+          equals: item.description,
+          mode: 'insensitive',
+        },
+      },
+    });
+    res.json({ ...item, usageCount });
+  } catch (error) {
+    console.error('Error fetching expense master item:', error);
+    res.status(500).json({ error: 'Failed to fetch expense master item' });
+  }
+});
+
+router.post('/master', async (req: Request, res: Response) => {
+  try {
+    await ensureExpenseColumns();
+    const { description, imageUrl, attachments, tags } = req.body;
+    if (!description || !String(description).trim()) {
+      return res.status(400).json({ error: 'Expense type description is required' });
+    }
+
+    const cleanDesc = String(description).trim();
+    const existing = await prisma.expenseMaster.findFirst({
+      where: {
+        description: {
+          equals: cleanDesc,
+          mode: 'insensitive',
+        },
+      },
+    });
+
+    if (existing) {
+      return res.status(409).json({ error: `"${existing.description}" already exists in Expense Master` });
+    }
+
+    const created = await prisma.expenseMaster.create({
+      data: {
+        description: cleanDesc,
+      },
+    });
+
+    res.status(201).json({ ...created, usageCount: 0 });
+  } catch (error) {
+    console.error('Error creating expense master item:', error);
+    res.status(500).json({ error: 'Failed to create expense master item' });
+  }
+});
+
+router.put('/master/:id', async (req: Request, res: Response) => {
+  try {
+    await ensureExpenseColumns();
+    const { id } = req.params;
+    const { description, imageUrl, attachments, tags } = req.body;
+    if (!description || !String(description).trim()) {
+      return res.status(400).json({ error: 'Expense type description is required' });
+    }
+
+    const existing = await prisma.expenseMaster.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ error: 'Expense master item not found' });
+    }
+
+    const cleanDesc = String(description).trim();
+    const duplicate = await prisma.expenseMaster.findFirst({
+      where: {
+        id: { not: id },
+        description: {
+          equals: cleanDesc,
+          mode: 'insensitive',
+        },
+      },
+    });
+    if (duplicate) {
+      return res.status(409).json({ error: `"${duplicate.description}" already exists in Expense Master` });
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const master = await tx.expenseMaster.update({
+        where: { id },
+        data: {
+          description: cleanDesc,
+          imageUrl: imageUrl !== undefined ? (imageUrl || null) : undefined,
+          attachments: attachments !== undefined ? attachments : undefined,
+          tags: tags !== undefined ? (tags || null) : undefined,
+        },
+      });
+
+      if (existing.description !== cleanDesc) {
+        await tx.expense.updateMany({
+          where: { description: existing.description },
+          data: { description: cleanDesc },
+        });
+      }
+
+      return master;
+    });
+
+    res.json(updated);
+  } catch (error) {
+    console.error('Error updating expense master item:', error);
+    res.status(500).json({ error: 'Failed to update expense master item' });
+  }
+});
+
+router.delete('/master/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    await prisma.expenseMaster.delete({ where: { id } });
+    res.status(204).send();
+  } catch (error) {
+    console.error('Error deleting expense master item:', error);
+    res.status(500).json({ error: 'Failed to delete expense master item' });
+  }
+});
+
+// POST add new description to ExpenseMaster
+router.post('/descriptions', async (req: Request, res: Response) => {
+  try {
+    const { description } = req.body;
+    if (!description || !description.trim()) {
+      return res.status(400).json({ error: 'Description is required' });
+    }
+
+    const cleanDesc = description.trim();
+    const existing = await prisma.expenseMaster.findUnique({
+      where: { description: cleanDesc },
+    });
+
+    if (existing) {
+      return res.json({ id: existing.description, description: existing.description, name: existing.description });
+    }
+
+    const created = await prisma.expenseMaster.create({
+      data: {
+        description: cleanDesc,
+      },
+    });
+
+    res.status(201).json({ id: created.description, description: created.description, name: created.description });
+  } catch (error) {
+    console.error('Error creating expense description:', error);
+    res.status(500).json({ error: 'Failed to create expense description' });
+  }
+});
+
 // GET single expense by id
 router.get('/:id', async (req: Request, res: Response) => {
   try {
@@ -89,70 +322,11 @@ router.get('/:id', async (req: Request, res: Response) => {
   }
 });
 
-// GET expense descriptions autocomplete options
-router.get('/descriptions', async (req: Request, res: Response) => {
-  try {
-    const masterItems = await prisma.expenseMaster.findMany({
-      orderBy: { description: 'asc' },
-    });
-
-    const distinctExpenses = await prisma.expense.findMany({
-      select: { description: true },
-      distinct: ['description'],
-    });
-
-    const set = new Set<string>();
-    DEFAULT_DESCRIPTIONS.forEach(d => set.add(d.trim()));
-    masterItems.forEach(m => set.add(m.description.trim()));
-    distinctExpenses.forEach(e => {
-      if (e.description) set.add(e.description.trim());
-    });
-
-    const result = Array.from(set).sort().map(desc => ({
-      id: desc,
-      description: desc,
-      name: desc,
-    }));
-
-    res.json(result);
-  } catch (error) {
-    console.error('Error fetching expense descriptions:', error);
-    res.status(500).json({ error: 'Failed to fetch expense descriptions' });
-  }
-});
-
-// POST add new description to ExpenseMaster
-router.post('/descriptions', async (req: Request, res: Response) => {
-  try {
-    const { description } = req.body;
-    if (!description || !description.trim()) {
-      return res.status(400).json({ error: 'Description is required' });
-    }
-
-    const cleanDesc = description.trim();
-    const existing = await prisma.expenseMaster.findUnique({
-      where: { description: cleanDesc },
-    });
-
-    if (existing) {
-      return res.json({ id: existing.description, description: existing.description, name: existing.description });
-    }
-
-    const created = await prisma.expenseMaster.create({
-      data: { description: cleanDesc },
-    });
-
-    res.status(201).json({ id: created.description, description: created.description, name: created.description });
-  } catch (error) {
-    console.error('Error creating expense description:', error);
-    res.status(500).json({ error: 'Failed to create expense description' });
-  }
-});
-
 // POST new expense
 router.post('/', async (req: Request, res: Response) => {
   try {
-    const { date, description, amount, notes, paymentType, companyId } = req.body;
+    await ensureExpenseColumns();
+    const { date, description, amount, notes, paymentType, companyId, imageUrl, attachments, tags } = req.body;
 
     if (!description || !description.trim()) {
       return res.status(400).json({ error: 'Description is required' });
@@ -184,6 +358,9 @@ router.post('/', async (req: Request, res: Response) => {
           notes: notes ? notes.trim() : null,
           paymentType: paymentType || 'CASH',
           companyId: companyId || null,
+          imageUrl: imageUrl || null,
+          attachments: attachments ?? null,
+          tags: tags ?? null,
         },
       });
 
@@ -231,8 +408,9 @@ router.post('/', async (req: Request, res: Response) => {
 // PUT update expense
 router.put('/:id', async (req: Request, res: Response) => {
   try {
+    await ensureExpenseColumns();
     const { id } = req.params;
-    const { date, description, amount, notes, paymentType, companyId } = req.body;
+    const { date, description, amount, notes, paymentType, companyId, imageUrl, attachments, tags } = req.body;
 
     if (!description || !description.trim()) {
       return res.status(400).json({ error: 'Description is required' });
@@ -254,16 +432,23 @@ router.put('/:id', async (req: Request, res: Response) => {
       // Ignore
     }
 
-    const updatedExpense = await prisma.expense.update({
-      where: { id },
-      data: {
-        date: date ? new Date(date) : undefined,
-        description: cleanDesc,
-        amount: Number(amount),
-        notes: notes !== undefined ? (notes ? notes.trim() : null) : undefined,
-        paymentType: paymentType || undefined,
-        companyId: companyId !== undefined ? (companyId || null) : undefined,
-      },
+    const updatedExpense = await prisma.$transaction(async (tx) => {
+      const exp = await tx.expense.update({
+        where: { id },
+        data: {
+          date: date ? new Date(date) : undefined,
+          description: cleanDesc,
+          amount: Number(amount),
+          notes: notes !== undefined ? (notes ? notes.trim() : null) : undefined,
+          paymentType: paymentType || undefined,
+          companyId: companyId !== undefined ? (companyId || null) : undefined,
+          imageUrl: imageUrl !== undefined ? (imageUrl || null) : undefined,
+          attachments: attachments !== undefined ? attachments : undefined,
+          tags: tags !== undefined ? (tags || null) : undefined,
+        },
+      });
+      await syncExpenseCashLedger(tx, exp);
+      return exp;
     });
 
     res.json(updatedExpense);

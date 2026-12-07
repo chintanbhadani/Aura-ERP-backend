@@ -205,6 +205,9 @@ model Expense {
   amount      Decimal  @db.Decimal(10, 2)
   paymentType PaymentType @default(CASH)
   notes       String?
+  imageUrl    String?
+  attachments Json?
+  tags        String?
   companyId   String?
   company     Company? @relation(fields: [companyId], references: [id])
   createdAt   DateTime @default(now())
@@ -214,6 +217,9 @@ model Expense {
 model ExpenseMaster {
   id          String   @id @default(uuid())
   description String   @unique
+  imageUrl    String?
+  attachments Json?
+  tags        String?
   createdAt   DateTime @default(now())
 }
 

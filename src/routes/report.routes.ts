@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { PrismaClient, Prisma } from '@prisma/client';
-import { createPaymentChargeExpense, syncPaymentChargeExpenses } from '../utils/paymentChargeExpense';
+import { createPaymentChargeExpense, syncPaymentChargeExpenses, syncExpenseCashLedger } from '../utils/paymentChargeExpense';
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -350,9 +350,12 @@ router.post('/cash-book/entry/:id/restore', async (req: Request, res: Response) 
       const currentDesc = expense.description || '';
       const restoredDesc = currentDesc.replace(/^\[CANCELLED\]\s*/, '').trim();
 
-      await prisma.expense.update({
-        where: { id },
-        data: { description: restoredDesc }
+      await prisma.$transaction(async (tx) => {
+        const updatedExp = await tx.expense.update({
+          where: { id },
+          data: { description: restoredDesc }
+        });
+        await syncExpenseCashLedger(tx, updatedExp);
       });
 
       return res.json({ success: true, message: 'Expense restored successfully' });
@@ -761,10 +764,15 @@ router.get('/cash-book', async (req: Request, res: Response) => {
         cashSale: dayCashSales,
         receivedCreditSale: dayReceivedCreditSale,
         cashPurchase: dayCashPurchases,
+        bankPurchase: dayBankPurchases,
+        mobileMoneyPurchase: dayMobileMoneyPurchases,
         cashExpense: dayCashExpenses,
+        bankExpense: dayBankExpenses,
+        mobileMoneyExpense: dayMobileMoneyExpenses,
         cashPaymentForPurchase: dayCashPaymentForPurchase,
         mobileMoneyPaymentForPurchase: dayMobileMoneySupplierOut,
         bankPaymentForPurchase: dayBankSupplierOut,
+        bankCustomerIn: dayBankCustomerIn,
         mobileMoneyCustomerIn: dayMobileMoneyCustomerIn,
         cashInBank: dayCashInBank,
         cashOutFromBank: dayCashOutFromBank,
@@ -804,10 +812,16 @@ router.get('/cash-book', async (req: Request, res: Response) => {
       cashSale: acc.cashSale + d.cashSale,
       receivedCreditSale: acc.receivedCreditSale + d.receivedCreditSale,
       cashPurchase: acc.cashPurchase + d.cashPurchase,
+      bankPurchase: (acc.bankPurchase || 0) + (d.bankPurchase || 0),
+      mobileMoneyPurchase: (acc.mobileMoneyPurchase || 0) + (d.mobileMoneyPurchase || 0),
       cashExpense: acc.cashExpense + d.cashExpense,
+      bankExpense: (acc.bankExpense || 0) + (d.bankExpense || 0),
+      mobileMoneyExpense: (acc.mobileMoneyExpense || 0) + (d.mobileMoneyExpense || 0),
       cashPaymentForPurchase: acc.cashPaymentForPurchase + d.cashPaymentForPurchase,
       mobileMoneyPaymentForPurchase: (acc.mobileMoneyPaymentForPurchase || 0) + (d.mobileMoneyPaymentForPurchase || 0),
       bankPaymentForPurchase: (acc.bankPaymentForPurchase || 0) + (d.bankPaymentForPurchase || 0),
+      bankCustomerIn: (acc.bankCustomerIn || 0) + (d.bankCustomerIn || 0),
+      mobileMoneyCustomerIn: (acc.mobileMoneyCustomerIn || 0) + (d.mobileMoneyCustomerIn || 0),
       cashInBank: acc.cashInBank + d.cashInBank,
       cashOutFromBank: acc.cashOutFromBank + d.cashOutFromBank,
     }), {
@@ -818,10 +832,16 @@ router.get('/cash-book', async (req: Request, res: Response) => {
       cashSale: 0,
       receivedCreditSale: 0,
       cashPurchase: 0,
+      bankPurchase: 0,
+      mobileMoneyPurchase: 0,
       cashExpense: 0,
+      bankExpense: 0,
+      mobileMoneyExpense: 0,
       cashPaymentForPurchase: 0,
       mobileMoneyPaymentForPurchase: 0,
       bankPaymentForPurchase: 0,
+      bankCustomerIn: 0,
+      mobileMoneyCustomerIn: 0,
       cashInBank: 0,
       cashOutFromBank: 0,
     });

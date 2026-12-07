@@ -4,6 +4,70 @@ export const getChargeDescriptionForPaymentType = (paymentType: string): string 
   return paymentType === 'MOBILE_MONEY' ? 'Mobile Money Charge' : 'Bank Transfer Charge';
 };
 
+/**
+ * Keeps CashLedger aligned with an Expense record (creating or replacing its OUT ledger entry).
+ */
+export async function syncExpenseCashLedger(
+  tx: any,
+  expense: {
+    id: string;
+    date: Date;
+    amount: any;
+    paymentType: PaymentType;
+    description?: string | null;
+    notes?: string | null;
+  }
+): Promise<void> {
+  if (!expense?.id) return;
+
+  const existingEntries = await tx.cashLedger.findMany({ where: { expenseId: expense.id } });
+  for (const entry of existingEntries) {
+    await tx.$queryRaw`
+      UPDATE "CashLedger"
+      SET "runningBalance" = "runningBalance" - ${Number(entry.amountChange)}
+      WHERE CAST("paymentType" AS TEXT) = ${String(entry.paymentType)}
+        AND date > ${entry.date}::TIMESTAMP
+    `;
+  }
+  await tx.cashLedger.deleteMany({ where: { expenseId: expense.id } });
+
+  const isCancelled =
+    (expense.description || '').includes('[CANCELLED]') ||
+    (expense.notes || '').includes('[CANCELLED]');
+  const expAmount = Math.round((Number(expense.amount) || 0) * 100) / 100;
+  if (isCancelled || expAmount <= 0) return;
+
+  const pType = String(expense.paymentType || 'CASH');
+  const currentBalanceResult: any = await tx.$queryRaw`
+    SELECT COALESCE(SUM("amountChange"), 0) AS balance_before
+    FROM "CashLedger"
+    WHERE CAST("paymentType" AS TEXT) = ${pType}
+      AND date < ${expense.date}::TIMESTAMP
+  `;
+  const balanceBefore = currentBalanceResult[0]?.balance_before
+    ? Number(currentBalanceResult[0].balance_before)
+    : 0;
+  const newRunningBalance = balanceBefore - expAmount;
+
+  await tx.cashLedger.create({
+    data: {
+      date: expense.date,
+      paymentType: expense.paymentType,
+      sourceType: 'EXPENSE',
+      amountChange: -expAmount,
+      runningBalance: newRunningBalance,
+      expenseId: expense.id,
+    },
+  });
+
+  await tx.$queryRaw`
+    UPDATE "CashLedger"
+    SET "runningBalance" = "runningBalance" - ${expAmount}
+    WHERE CAST("paymentType" AS TEXT) = ${pType}
+      AND date > ${expense.date}::TIMESTAMP
+  `;
+}
+
 export const resolveFeePaymentType = (paymentType?: string | null): 'BANK' | 'MOBILE_MONEY' | null => {
   if (paymentType === 'MOBILE_MONEY') return 'MOBILE_MONEY';
   if (paymentType === 'BANK') return 'BANK';
