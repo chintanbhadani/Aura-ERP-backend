@@ -1,0 +1,5 @@
+{
+  "provider": "gemini",
+  "model": "gemini-3.8-flash",
+  "apiKey": "AIzaSyAp68Rwfu2g2yUJ3bacEA827I0FjYe4wdM"
+}

@@ -167,6 +167,9 @@ model Invoice {
   companyId String?
   company   Company?  @relation(fields: [companyId], references: [id])
 
+  paymentAccountId String?
+  paymentAccount   PaymentAccount? @relation(fields: [paymentAccountId], references: [id])
+
   imageUrl    String?
   attachments Json?
 
@@ -210,6 +213,8 @@ model Expense {
   tags        String?
   companyId   String?
   company     Company? @relation(fields: [companyId], references: [id])
+  paymentAccountId String?
+  paymentAccount   PaymentAccount? @relation(fields: [paymentAccountId], references: [id])
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 }
@@ -258,6 +263,9 @@ model Payment {
   companyId     String?
   company       Company?    @relation(fields: [companyId], references: [id])
 
+  paymentAccountId String?
+  paymentAccount   PaymentAccount? @relation(fields: [paymentAccountId], references: [id])
+
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
 }
@@ -274,7 +282,25 @@ model CashLedger {
   invoiceId      String?
   expenseId      String?
   paymentId      String?
+  paymentAccountId String?
   
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+}
+
+model PaymentAccount {
+  id             String      @id @default(uuid())
+  type           PaymentType // BANK or MOBILE_MONEY
+  accountName    String      // e.g. "Airtel Money", "MTN MoMo", "Stanbic Bank"
+  accountNumber  String      // Phone number or Bank account number
+  provider       String?     // e.g. "Airtel", "MTN", "Stanbic"
+  openingBalance Decimal     @default(0) @db.Decimal(14, 2)
+  isDefault      Boolean     @default(false)
+  disabled       Boolean     @default(false)
+  companyId      String?
+  invoices       Invoice[]
+  expenses       Expense[]
+  payments       Payment[]
   createdAt      DateTime    @default(now())
   updatedAt      DateTime    @updatedAt
 }

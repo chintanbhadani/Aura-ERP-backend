@@ -326,7 +326,7 @@ router.get('/:id', async (req: Request, res: Response) => {
 router.post('/', async (req: Request, res: Response) => {
   try {
     await ensureExpenseColumns();
-    const { date, description, amount, notes, paymentType, companyId, imageUrl, attachments, tags } = req.body;
+    const { date, description, amount, notes, paymentType, companyId, paymentAccountId, imageUrl, attachments, tags } = req.body;
 
     if (!description || !description.trim()) {
       return res.status(400).json({ error: 'Description is required' });
@@ -357,6 +357,7 @@ router.post('/', async (req: Request, res: Response) => {
           amount: Number(amount),
           notes: notes ? notes.trim() : null,
           paymentType: paymentType || 'CASH',
+          paymentAccountId: paymentAccountId || null,
           companyId: companyId || null,
           imageUrl: imageUrl || null,
           attachments: attachments ?? null,
@@ -410,7 +411,7 @@ router.put('/:id', async (req: Request, res: Response) => {
   try {
     await ensureExpenseColumns();
     const { id } = req.params;
-    const { date, description, amount, notes, paymentType, companyId, imageUrl, attachments, tags } = req.body;
+    const { date, description, amount, notes, paymentType, companyId, paymentAccountId, imageUrl, attachments, tags } = req.body;
 
     if (!description || !description.trim()) {
       return res.status(400).json({ error: 'Description is required' });
@@ -441,6 +442,7 @@ router.put('/:id', async (req: Request, res: Response) => {
           amount: Number(amount),
           notes: notes !== undefined ? (notes ? notes.trim() : null) : undefined,
           paymentType: paymentType || undefined,
+          paymentAccountId: paymentAccountId !== undefined ? (paymentAccountId || null) : undefined,
           companyId: companyId !== undefined ? (companyId || null) : undefined,
           imageUrl: imageUrl !== undefined ? (imageUrl || null) : undefined,
           attachments: attachments !== undefined ? attachments : undefined,

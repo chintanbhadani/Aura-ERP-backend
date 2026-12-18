@@ -29,6 +29,7 @@ router.post('/', async (req: Request, res: Response) => {
     const {
       date,
       paymentType,
+      paymentAccountId,
       direction,
       amount,
       description,
@@ -57,6 +58,7 @@ router.post('/', async (req: Request, res: Response) => {
         data: {
           date: paymentDate,
           paymentType: pType,
+          paymentAccountId: paymentAccountId || null,
           direction,
           amount: pAmount,
           transactionCharge: numCharge,
@@ -82,6 +84,7 @@ router.post('/', async (req: Request, res: Response) => {
         data: {
           date: paymentDate,
           paymentType: pType,
+          paymentAccountId: paymentAccountId || null,
           sourceType: 'PAYMENT',
           amountChange: amountChange,
           runningBalance: newRunningBalance,
