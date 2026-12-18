@@ -241,6 +241,7 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
           amount: transactionCharge,
           paymentType: feeTypeOrNull(feePaymentType),
           companyId: invoice.companyId || null,
+          paymentAccountId: (invoice as any).paymentAccountId || null,
           notes: feeNotes,
         },
       });
@@ -253,6 +254,7 @@ export async function syncInvoiceExpenses(tx: any, invoice: any) {
           amount: transactionCharge,
           paymentType: feeTypeOrNull(feePaymentType),
           companyId: invoice.companyId || null,
+          paymentAccountId: (invoice as any).paymentAccountId || null,
           notes: feeNotes,
         },
       });

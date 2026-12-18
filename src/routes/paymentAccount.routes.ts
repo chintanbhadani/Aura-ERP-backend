@@ -53,7 +53,13 @@ router.get('/balances', async (_req, res) => {
         },
       }),
       prisma.expense.findMany({
-        where: { paymentType: { in: ['BANK', 'MOBILE_MONEY'] } },
+        where: {
+          paymentType: { in: ['BANK', 'MOBILE_MONEY'] },
+          NOT: [
+            { description: { startsWith: 'Shipping Charge' } },
+            { description: { startsWith: 'Labor Cost' } },
+          ],
+        },
         select: { paymentType: true, paymentAccountId: true, amount: true },
       }),
       prisma.payment.findMany({
