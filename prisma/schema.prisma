@@ -87,6 +87,8 @@ model User {
   twoFactorEnabled Boolean? @default(true)
   isTwoFactorSetup Boolean? @default(false)
   attachments      Json?    @default("[]")
+  resetToken       String?
+  resetTokenExpiry DateTime?
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 }

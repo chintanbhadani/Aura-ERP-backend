@@ -1,6 +1,8 @@
 import { Router, Request, Response } from 'express';
+import bcrypt from 'bcrypt';
 import { PrismaClient } from '@prisma/client';
 
+const SALT_ROUNDS = Number(process.env.BCRYPT_SALT_ROUNDS || 10);
 const router = Router();
 const prisma = new PrismaClient();
 
@@ -143,7 +145,7 @@ router.post('/', async (req: Request, res: Response) => {
         name: fullName || name || username,
         email: email ? email.trim().toLowerCase() : null,
         contactNumber: contactNumber || null,
-        password: password || 'Default@123',
+        password: await bcrypt.hash(String(password || 'Default@123'), SALT_ROUNDS),
         role: role || 'Admin',
         status: status || 'Active',
         employeeId: employeeId || `EMP-${Date.now().toString().slice(-5)}`,
@@ -184,7 +186,7 @@ router.put('/:id', async (req: Request, res: Response) => {
     if (fullName !== undefined || name !== undefined) dataToUpdate.name = fullName || name;
     if (email !== undefined) dataToUpdate.email = email ? email.trim().toLowerCase() : null;
     if (contactNumber !== undefined) dataToUpdate.contactNumber = contactNumber;
-    if (password && password.trim() !== '') dataToUpdate.password = password;
+    if (password && password.trim() !== '') dataToUpdate.password = await bcrypt.hash(String(password), SALT_ROUNDS);
     if (role !== undefined) dataToUpdate.role = role;
     if (status !== undefined) dataToUpdate.status = status;
     if (employeeId !== undefined) dataToUpdate.employeeId = employeeId;
@@ -252,7 +254,7 @@ router.post('/:id/change-password', async (req: Request, res: Response) => {
 
     await prisma.user.update({
       where: { id },
-      data: { password }
+      data: { password: await bcrypt.hash(String(password), SALT_ROUNDS) }
     });
 
     res.json({ success: true, message: 'Password changed successfully' });

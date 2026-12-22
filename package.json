@@ -22,17 +22,19 @@
   },
   "dependencies": {
     "@prisma/client": "^5.22.0",
+    "bcrypt": "^6.0.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.18.2",
     "isomorphic-fetch": "^3.0.0",
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.3.0",
+    "nodemailer": "^10.6.8",
     "react-toastify": "^11.1.0",
     "winston": "^3.19.0",
     "xlsx": "^0.18.5"
   },
-  "devDependencies": { 
+  "devDependencies": {
     "@types/bcrypt": "^5.0.2",
     "@types/cors": "^2.8.17",
     "@types/express": "^4.17.21",
