@@ -442,6 +442,7 @@ router.get('/available-batches/:productId', async (req: Request, res: Response) 
         where: {
           sourceProductId: productId,
           purchaseItemId: { not: null },
+          status: 'Submitted',
         },
         select: {
           purchaseItemId: true,
